@@ -101,6 +101,13 @@ services:
       - apparmor:unconfined
     restart: unless-stopped
 
+  # Tor solo client per arricchire i segnalibri .onion (usato solo dal worker).
+  # Nessuna porta pubblicata: SOCKS raggiungibile solo dalla rete interna.
+  tor:
+    build: ./tor
+    networks: [linko-net]
+    restart: unless-stopped
+
   worker:
     build:
       context: ./worker
@@ -124,6 +131,8 @@ services:
       WATCH_SECRET_KEY: ${WATCH_SECRET_KEY:?WATCH_SECRET_KEY mancante in .env}
       LINKO_PUBLIC_URL: ${LINKO_PUBLIC_URL:-${CORS_ORIGIN:-http://localhost:3000}}
       BROWSER_WS_URL: ws://browser:3000/
+      RESIDENTIAL_PROXY_URL: ${RESIDENTIAL_PROXY_URL:-}
+      TOR_SOCKS_HOST: tor
       SCRAPING_DELAY_MS: ${SCRAPING_DELAY_MS:-1200}
       SCRAPING_TIMEOUT_MS: ${SCRAPING_TIMEOUT_MS:-10000}
       HTTP_CHECK_TIMEOUT_MS: ${HTTP_CHECK_TIMEOUT_MS:-8000}

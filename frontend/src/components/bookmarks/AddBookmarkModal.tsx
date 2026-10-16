@@ -2,28 +2,34 @@
 
 import { FormEvent, useState } from 'react';
 import Modal from '@/components/ui/Modal';
-import { bookmarks as bookmarksApi } from '@/lib/api';
+import { bookmarks as bookmarksApi, folders as foldersApi } from '@/lib/api';
 import type { Bookmark, Folder } from '@/types/api';
 
 interface Props {
   folders: Folder[];
   onClose: () => void;
   onCreated: (b: Bookmark) => void;
+  /** Cartella creata al volo dal modal (per aggiornare la sidebar) */
+  onFolderCreated?: (f: Folder) => void;
   /** Valori pre-compilati dal bookmarklet (opzionali) */
   initialUrl?: string;
   initialTitle?: string;
 }
 
+const NEW_FOLDER = '__new__';
+
 export default function AddBookmarkModal({
   folders,
   onClose,
   onCreated,
+  onFolderCreated,
   initialUrl = '',
   initialTitle = '',
 }: Props) {
   const [url, setUrl] = useState(initialUrl);
   const [title, setTitle] = useState(initialTitle);
   const [folderId, setFolderId] = useState('');
+  const [newFolderName, setNewFolderName] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -38,10 +44,28 @@ export default function AddBookmarkModal({
       if (!effectiveTitle && url) {
         try { effectiveTitle = new URL(url).hostname; } catch { effectiveTitle = url; }
       }
+      let targetFolderId = folderId;
+      if (folderId === NEW_FOLDER) {
+        const name = newFolderName.trim();
+        if (!name) {
+          setError('Scrivi il nome della nuova cartella.');
+          return;
+        }
+        // Stesso nome di una cartella esistente: si usa quella, niente doppioni
+        let folder = folders.find((f) => f.name.trim().toLowerCase() === name.toLowerCase());
+        if (!folder) {
+          folder = await foldersApi.create(name);
+          onFolderCreated?.(folder);
+        }
+        targetFolderId = folder.id;
+        // Se il salvataggio del link fallisce, un nuovo tentativo non ricrea la cartella
+        setFolderId(folder.id);
+        setNewFolderName('');
+      }
       const created = await bookmarksApi.create({
         url,
         title: effectiveTitle,
-        folderId: folderId || undefined,
+        folderId: targetFolderId || undefined,
       });
       onCreated(created);
       onClose();
@@ -96,23 +120,37 @@ export default function AddBookmarkModal({
           <p className="field-hint">Se lo lasci vuoto viene usato il dominio.</p>
         </div>
 
-        {folders.length > 0 && (
-          <div className="mb-4">
-            <label className="field-label" htmlFor="bm-folder">Cartella</label>
-            <select
-              id="bm-folder"
-              name="folder"
-              className="input"
-              value={folderId}
-              onChange={(e) => setFolderId(e.target.value)}
-            >
-              <option value="">Senza categoria</option>
-              {folders.map((f) => (
-                <option key={f.id} value={f.id}>{f.name}</option>
-              ))}
-            </select>
-          </div>
-        )}
+        <div className="mb-4">
+          <label className="field-label" htmlFor="bm-folder">Cartella</label>
+          <select
+            id="bm-folder"
+            name="folder"
+            className="input"
+            value={folderId}
+            onChange={(e) => setFolderId(e.target.value)}
+          >
+            <option value="">Senza categoria</option>
+            {folders.map((f) => (
+              <option key={f.id} value={f.id}>{f.name}</option>
+            ))}
+            <option value={NEW_FOLDER}>+ Nuova cartella…</option>
+          </select>
+          {folderId === NEW_FOLDER && (
+            <input
+              id="bm-new-folder"
+              name="newFolder"
+              className="input mt-2"
+              type="text"
+              autoComplete="off"
+              aria-label="Nome della nuova cartella"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="Nome della nuova cartella…"
+              autoFocus
+              required
+            />
+          )}
+        </div>
 
         <div aria-live="polite">
           {error && <div className="alert-error mb-4">{error}</div>}

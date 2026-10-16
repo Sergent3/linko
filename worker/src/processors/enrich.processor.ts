@@ -23,6 +23,7 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import TurndownService from 'turndown';
 import { SocksProxyAgent } from 'socks-proxy-agent';
+import { isBlockedStatus, proxyAgent, proxyAvailable } from '../watch/proxy';
 import { prisma } from '../lib/prisma';
 import { config } from '../config';
 
@@ -31,8 +32,10 @@ export interface EnrichJobData {
   url: string;
 }
 
-const TOR_HOST = '127.0.0.1';
-const TOR_PORT = 9050;
+// Servizio "tor" di docker-compose (SOCKS5 solo sulla rete interna)
+const TOR_HOST = config.TOR_SOCKS_HOST;
+const TOR_PORT = config.TOR_SOCKS_PORT;
+const TOR_TIMEOUT_MS = 45_000;
 
 // Header che simulano un browser reale per evitare blocchi semplici
 const SCRAPING_HEADERS = {
@@ -111,15 +114,31 @@ export async function enrichProcessor(job: Job<EnrichJobData>): Promise<void> {
       ? new SocksProxyAgent(`socks5h://${TOR_HOST}:${TOR_PORT}`)
       : undefined;
 
-    const response = await axios.get<string>(url, {
+    let response = await axios.get<string>(url, {
       headers: SCRAPING_HEADERS,
-      timeout: config.SCRAPING_TIMEOUT_MS,
+      // Su Tor i circuiti verso un .onion richiedono spesso 15-30 s
+      timeout: onion ? Math.max(config.SCRAPING_TIMEOUT_MS, TOR_TIMEOUT_MS) : config.SCRAPING_TIMEOUT_MS,
       maxRedirects: 5,
       validateStatus: () => true, // Non lanciare mai su 4xx/5xx
       responseType: 'text',
       // socks5h: la risoluzione DNS avviene dentro Tor (necessario per .onion)
       ...(agent && { httpAgent: agent, httpsAgent: agent }),
     });
+
+    // Sito che blocca l'IP del VPS: un tentativo dal proxy residenziale, se configurato
+    if (!onion && isBlockedStatus(response.status) && proxyAvailable()) {
+      const retry = await axios.get<string>(url, {
+        headers: SCRAPING_HEADERS,
+        timeout: config.SCRAPING_TIMEOUT_MS,
+        maxRedirects: 5,
+        validateStatus: () => true,
+        responseType: 'text',
+        httpAgent: proxyAgent(),
+        httpsAgent: proxyAgent(),
+        proxy: false,
+      }).catch(() => null);
+      if (retry && !isBlockedStatus(retry.status)) response = retry;
+    }
 
     // Per redirect o errori HTTP: salva lo status e chiudi senza errore
     if (response.status >= 400) {

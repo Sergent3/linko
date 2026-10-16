@@ -10,6 +10,7 @@ import dns from 'dns/promises';
 import net from 'net';
 import axios from 'axios';
 import { config } from '../config';
+import { isBlockedError, isBlockedStatus, proxyAgent, proxyAvailable, rememberedProxy, rememberProxy } from './proxy';
 
 export const SCRAPING_HEADERS = {
   'User-Agent':
@@ -172,14 +173,35 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
       headers.Cookie = [...jar].map(([n, v]) => `${n}=${v}`).join('; ');
       if (auth.userAgent) headers['User-Agent'] = auth.userAgent;
     }
-    const res = await axios.get<ArrayBuffer>(url.toString(), {
+    // Proxy residenziale solo su https (o senza cookie): in chiaro il proxy leggerebbe la sessione
+    const proxyOk = proxyAvailable() && (url.protocol === 'https:' || !auth);
+    const get = (viaProxy: boolean) => axios.get<ArrayBuffer>(url.toString(), {
       headers,
       timeout: config.SCRAPING_TIMEOUT_MS,
       maxRedirects: 0,
       maxContentLength: MAX_BYTES,
       responseType: 'arraybuffer',
       validateStatus: () => true,
+      ...(viaProxy && { httpAgent: proxyAgent(), httpsAgent: proxyAgent(), proxy: false as const }),
     });
+    let viaProxy = proxyOk && rememberedProxy(url.hostname);
+    let res;
+    try {
+      res = await get(viaProxy);
+    } catch (err) {
+      if (viaProxy || !proxyOk || !isBlockedError(err)) throw err;
+      viaProxy = true;
+      res = await get(true);
+      rememberProxy(url.hostname);
+    }
+    if (!viaProxy && proxyOk && isBlockedStatus(res.status)) {
+      const retry = await get(true).catch(() => null);
+      if (retry && !isBlockedStatus(retry.status)) {
+        console.log(`[watch] ${url.hostname} blocca il VPS (HTTP ${res.status}): uso il proxy residenziale`);
+        rememberProxy(url.hostname);
+        res = retry;
+      }
+    }
     const setCookie = res.headers['set-cookie'];
     if (jar && Array.isArray(setCookie)) {
       for (const c of setCookie) {

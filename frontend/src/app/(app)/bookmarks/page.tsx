@@ -504,6 +504,10 @@ export default function BookmarksDashboardPage() {
           folders={folderList}
           onClose={closeModal}
           onCreated={handleCreated}
+          onFolderCreated={(folder) => {
+            setFolderList((prev) => [...prev, folder]);
+            setFolderOrder((prev) => { const o = [...prev, folder.id]; saveOrder(o); return o; });
+          }}
           initialUrl={bookmarkletUrl}
           initialTitle={bookmarkletTitle}
         />

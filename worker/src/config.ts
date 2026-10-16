@@ -12,6 +12,11 @@ const envSchema = z.object({
   // IP pubblici da trattare come interni (es. l'IP del VPS stesso), separati da virgola
   // Browser di riserva per i siti con verifica anti-bot (servizio "browser" di docker-compose)
   BROWSER_WS_URL: z.string().url().optional(),
+  // Proxy residenziale di riserva per i siti che bloccano l'IP del VPS (http://user:pass@host:porta)
+  RESIDENTIAL_PROXY_URL: z.string().url().optional().or(z.literal('').transform(() => undefined)),
+  // Proxy SOCKS5 di Tor per i segnalibri .onion
+  TOR_SOCKS_HOST: z.string().default('127.0.0.1'),
+  TOR_SOCKS_PORT: z.coerce.number().int().default(9050),
   // Chiave AES-256 in base64 per i cookie dei siti (SiteCredential)
   WATCH_SECRET_KEY: z.string().min(40),
   // Indirizzo pubblico di Linko, per i link nelle notifiche Telegram

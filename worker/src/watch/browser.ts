@@ -11,6 +11,7 @@
 import { chromium, type Browser, type Response } from 'playwright-core';
 import { config } from '../config';
 import { assertPublicUrl, authFor, SCRAPING_HEADERS, type FetchedPage, type SiteAuth } from './http';
+import { browserProxy, proxyAvailable, rememberedProxy, rememberProxy } from './proxy';
 
 const NAV_TIMEOUT_MS = 30_000;
 const CHALLENGE_WAIT_MS = 20_000;
@@ -62,14 +63,34 @@ export function browserAvailable(): boolean {
   return !!config.BROWSER_WS_URL;
 }
 
-/** Apre la pagina nel browser e restituisce l'HTML finale, dopo l'eventuale verifica. */
+class ChallengeError extends Error {}
+
+/**
+ * Apre la pagina nel browser e restituisce l'HTML finale, dopo l'eventuale verifica.
+ * Se la verifica non si risolve dall'IP del VPS, riprova attraverso il proxy residenziale.
+ */
 export async function fetchWithBrowser(rawUrl: string, auths: SiteAuth[] = []): Promise<FetchedPage> {
   const start = await assertPublicUrl(rawUrl);
   const auth = authFor(start.hostname, auths);
+  // Proxy solo su https (o senza cookie): in chiaro il proxy leggerebbe la sessione
+  const proxyOk = proxyAvailable() && (start.protocol === 'https:' || !auth);
+  const viaProxy = proxyOk && rememberedProxy(start.hostname);
+  try {
+    return await openInBrowser(start, auth, viaProxy);
+  } catch (err) {
+    if (!(err instanceof ChallengeError) || viaProxy || !proxyOk) throw err;
+    console.log(`[watch] ${start.hostname}: verifica anti-bot irrisolta dal VPS, riprovo col proxy residenziale`);
+    const page = await openInBrowser(start, auth, true);
+    rememberProxy(start.hostname);
+    return page;
+  }
+}
 
+function openInBrowser(start: URL, auth: SiteAuth | undefined, viaProxy: boolean): Promise<FetchedPage> {
   return withSlot(async () => {
     const browser = await getBrowser();
     const context = await browser.newContext({
+      ...(viaProxy && { proxy: browserProxy() }),
       userAgent: auth?.userAgent ?? SCRAPING_HEADERS['User-Agent'],
       locale: 'it-IT',
       extraHTTPHeaders: { 'Accept-Language': SCRAPING_HEADERS['Accept-Language'] },
@@ -114,7 +135,7 @@ export async function fetchWithBrowser(rawUrl: string, auths: SiteAuth[] = []): 
         html = await page.content();
       }
       if (stillChallenged(await page.title(), html)) {
-        throw new Error('La verifica anti-bot del sito non si è risolta: il sito potrebbe richiedere un intervento manuale (captcha)');
+        throw new ChallengeError('La verifica anti-bot del sito non si è risolta: il sito potrebbe richiedere un intervento manuale (captcha)');
       }
       // Dopo la verifica la pagina si ricarica: conta lo status dell'ultima risposta reale
       const final: Response | null = lastNav ?? response;
