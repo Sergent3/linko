@@ -158,7 +158,9 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
   let current = rawUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const url = await assertPublicUrl(current);
-    if (rememberedBrowser(url.hostname)) {
+    // Dominio passato bene dal proxy residenziale: prima di nuovo col proxy, il browser
+    // automatico viene riconosciuto dagli anti-bot (DDoS-Guard) anche da IP residenziale
+    if (rememberedBrowser(url.hostname) && !(proxyAvailable() && rememberedProxy(url.hostname))) {
       const { browserAvailable, fetchWithBrowser } = await import('./browser');
       if (browserAvailable()) return fetchWithBrowser(url.toString(), auths);
     }
@@ -194,11 +196,13 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
       res = await get(true);
       rememberProxy(url.hostname);
     }
-    if (!viaProxy && proxyOk && isBlockedStatus(res.status)) {
+    // 503: anche la verifica di Cloudflare risponde così
+    if (!viaProxy && proxyOk && (isBlockedStatus(res.status) || res.status === 503)) {
       const retry = await get(true).catch(() => null);
-      if (retry && !isBlockedStatus(retry.status)) {
+      if (retry && retry.status < 400) {
         console.log(`[watch] ${url.hostname} blocca il VPS (HTTP ${res.status}): uso il proxy residenziale`);
         rememberProxy(url.hostname);
+        needsBrowser.delete(url.hostname);
         res = retry;
       }
     }
