@@ -3,6 +3,7 @@
  */
 
 import * as cheerio from 'cheerio';
+import type { AnyNode } from 'domhandler';
 
 export interface FeedItem {
   title: string;
@@ -12,6 +13,8 @@ export interface FeedItem {
   tags: string[];
   /** Identificativo stabile: guid/id se presente, altrimenti l'URL. */
   key: string;
+  /** Copertina ricavata dal feed (enclosure/media/itunes o primo <img> del contenuto), assoluta. */
+  image?: string;
 }
 
 export interface ParsedFeed {
@@ -54,6 +57,52 @@ function decodeHtml(s: string): string {
   return clean(cheerio.load(`<p>${s}</p>`)('p').text());
 }
 
+const IMG_EXT = /\.(jpe?g|png|webp|gif|avif)(?:[?#]|$)/i;
+
+/** Decodifica le entità ampersand (&amp;, &#38;, &#038;, &#x26;) comuni negli URL presi da content:encoded. */
+function decodeAmp(u: string): string {
+  return u.replace(/&(?:amp|#0*38|#x0*26);/gi, '&');
+}
+
+/**
+ * Copertina di una voce del feed: enclosure immagine, Media RSS (media:content/thumbnail),
+ * itunes:image, oppure il primo <img> dentro content:encoded/description/summary.
+ * Restituisce un URL assoluto http(s), o undefined.
+ */
+function entryImage($: cheerio.CheerioAPI, el: AnyNode, baseUrl: string): string | undefined {
+  const $e = $(el);
+  let raw: string | undefined;
+  // enclosure (RSS) e link rel="enclosure" (Atom), solo se di tipo immagine
+  $e.children('enclosure, link[rel="enclosure"]').each((_, c) => {
+    if (raw) return;
+    const type = ($(c).attr('type') ?? '').toLowerCase();
+    const u = $(c).attr('url') ?? $(c).attr('href');
+    if (u && (type.startsWith('image') || IMG_EXT.test(u))) raw = u;
+  });
+  // Media RSS: media:content (anche dentro media:group) e media:thumbnail
+  if (!raw) {
+    $e.find('media\\:content, media\\:thumbnail').each((_, c) => {
+      if (raw) return;
+      const type = ($(c).attr('type') ?? '').toLowerCase();
+      const medium = ($(c).attr('medium') ?? '').toLowerCase();
+      const u = $(c).attr('url');
+      if (u && (medium === 'image' || type.startsWith('image') || IMG_EXT.test(u) || !type)) raw = u;
+    });
+  }
+  // itunes:image
+  if (!raw) raw = $e.find('itunes\\:image').first().attr('href');
+  // Primo <img> nel contenuto HTML della voce
+  if (!raw) {
+    const html = $e.children('content\\:encoded').first().text()
+      || $e.children('description').first().text()
+      || $e.children('summary').first().text()
+      || $e.children('content').first().text();
+    const m = html.match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (m) raw = m[1];
+  }
+  return raw ? (absolute(decodeAmp(raw), baseUrl) ?? undefined) : undefined;
+}
+
 /** Legge un feed. Restituisce null se il contenuto non è un feed riconosciuto. */
 export function parseFeed(xml: string, baseUrl: string): ParsedFeed | null {
   if (!looksLikeFeed(xml)) return null;
@@ -92,7 +141,8 @@ export function parseFeed(xml: string, baseUrl: string): ParsedFeed | null {
     const title = decodeHtml($e.children('title').first().text());
     if (!url || !title || seen.has(key)) return;
     seen.add(key);
-    items.push({ title: title.slice(0, 300), url, ...(date && { publishedAt: date }), tags: tags.filter(Boolean), key });
+    const image = entryImage($, el, url);
+    items.push({ title: title.slice(0, 300), url, ...(date && { publishedAt: date }), tags: tags.filter(Boolean), key, ...(image && { image }) });
   });
 
   return { title: feedTitle, items };

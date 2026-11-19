@@ -39,3 +39,27 @@ Thumbs.db
 backend/node_modules/
 worker/node_modules/
 frontend/node_modules/
+
+# Backup/dump locali con segreti — mai committare
+.env.bak*
+env_dump.txt
+gitconfig_out.txt
+*.bak-*
+docker-compose.yml.bak*
+
+# Dati persistenti container
+/data/
+
+# Build artifacts
+*.tsbuildinfo
+
+# Script usa-e-getta / probe locali
+worker/.probe.js
+worker/recheck.js
+backend/do_import.ts
+
+# Screenshot stray root
+/screenshot.png
+
+# CI workflow: il PAT non ha scope workflow, gestito a parte
+.github/

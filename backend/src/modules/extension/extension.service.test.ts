@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../lib/prisma', () => ({ prisma: {} }));
 vi.mock('../../lib/queue', () => ({ watchQueue: {} }));
+vi.mock('../../lib/redis', () => ({ redis: {} }));
 
 import { targetUrl } from './extension.service';
 

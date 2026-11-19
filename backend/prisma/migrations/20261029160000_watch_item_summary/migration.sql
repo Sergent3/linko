@@ -1,0 +1,1 @@
+ALTER TABLE "WatchItem" ADD COLUMN "summary" TEXT[] DEFAULT ARRAY[]::TEXT[];

@@ -80,13 +80,32 @@ function postContent($: cheerio.CheerioAPI, id: string, pageUrl: string): ItemCo
   });
   normalizeMedia($, $body);
   const thread = clean($('h1.p-title-value').first().text()) || clean($('title').text());
+  // Copertina del post: la prima immagine vera del corpo (allegato/immagine incorporata),
+  // saltando emoticon e icone; in mancanza, l'og:image della discussione.
+  const ogImage = $('meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"]').first().attr('content');
   return {
     url: pageUrl,
     title: thread,
     author: clean($post.attr('data-author') ?? $post.find('.message-name').first().text()) || undefined,
     publishedAt: isoDate($post.find('time[datetime]').first().attr('datetime')),
+    image: firstBodyImage($, $body) ?? ogImage,
     html: ($body.html() ?? '').slice(0, MAX_HTML),
   };
+}
+
+/** Prima immagine utile nel corpo di un post: un allegato o un'immagine incorporata, non un'emoticon. */
+function firstBodyImage($: cheerio.CheerioAPI, $body: cheerio.Cheerio<AnyNode>): string | undefined {
+  let found: string | undefined;
+  $body.find('img').each((_, el) => {
+    if (found) return;
+    const $img = $(el);
+    const cls = $img.attr('class') ?? '';
+    // Emoticon/smilie e icone di XenForo: non sono copertine
+    if (/\b(smilie|emoji|favicon|reaction)\b/i.test(cls) || $img.attr('data-smilie') != null) return;
+    const src = $img.attr('src');
+    if (src && /^https?:\/\//i.test(src)) found = src;
+  });
+  return found;
 }
 
 function articleContent($: cheerio.CheerioAPI, pageUrl: string): ItemContent {
@@ -139,7 +158,7 @@ function articleContent($: cheerio.CheerioAPI, pageUrl: string): ItemContent {
     title,
     author: clean(meta('author') ?? meta('article:author')) || undefined,
     publishedAt: isoDate(meta('article:published_time') ?? $('time[datetime]').first().attr('datetime')),
-    image: meta('og:image'),
+    image: meta('og:image') ?? meta('og:image:url') ?? meta('twitter:image') ?? meta('twitter:image:src'),
     html: html.slice(0, MAX_HTML),
   };
 }

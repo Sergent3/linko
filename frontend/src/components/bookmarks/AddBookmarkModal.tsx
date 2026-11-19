@@ -11,9 +11,10 @@ interface Props {
   onCreated: (b: Bookmark) => void;
   /** Cartella creata al volo dal modal (per aggiornare la sidebar) */
   onFolderCreated?: (f: Folder) => void;
-  /** Valori pre-compilati dal bookmarklet (opzionali) */
+  /** Valori pre-compilati dal bookmarklet o dal widget cartella (opzionali) */
   initialUrl?: string;
   initialTitle?: string;
+  initialFolderId?: string;
 }
 
 const NEW_FOLDER = '__new__';
@@ -25,11 +26,13 @@ export default function AddBookmarkModal({
   onFolderCreated,
   initialUrl = '',
   initialTitle = '',
+  initialFolderId = '',
 }: Props) {
   const [url, setUrl] = useState(initialUrl);
   const [title, setTitle] = useState(initialTitle);
-  const [folderId, setFolderId] = useState('');
+  const [folderId, setFolderId] = useState(initialFolderId);
   const [newFolderName, setNewFolderName] = useState('');
+  const [tagsInput, setTagsInput] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -44,6 +47,10 @@ export default function AddBookmarkModal({
       if (!effectiveTitle && url) {
         try { effectiveTitle = new URL(url).hostname; } catch { effectiveTitle = url; }
       }
+      const tags = tagsInput
+        .split(',')
+        .map((t) => t.trim().replace(/^#/, '').toLowerCase())
+        .filter(Boolean);
       let targetFolderId = folderId;
       if (folderId === NEW_FOLDER) {
         const name = newFolderName.trim();
@@ -66,6 +73,7 @@ export default function AddBookmarkModal({
         url,
         title: effectiveTitle,
         folderId: targetFolderId || undefined,
+        ...(tags.length > 0 && { tags }),
       });
       onCreated(created);
       onClose();
@@ -150,6 +158,20 @@ export default function AddBookmarkModal({
               required
             />
           )}
+        </div>
+
+        <div className="mb-4">
+          <label className="field-label" htmlFor="bm-tags">Tag (opzionali)</label>
+          <input
+            id="bm-tags"
+            name="tags"
+            className="input"
+            type="text"
+            autoComplete="off"
+            value={tagsInput}
+            onChange={(e) => setTagsInput(e.target.value)}
+            placeholder="es. lavoro, guide, dev (separati da virgola)"
+          />
         </div>
 
         <div aria-live="polite">

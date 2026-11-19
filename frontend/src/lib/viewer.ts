@@ -2,16 +2,33 @@
 
 import { useEffect, useState } from 'react';
 
+const HTTPS_VIEWER_ORIGIN = 'https://linko.51-38-82-241.sslip.io';
+
 /**
- * Il viewer remoto (/viewer, servito da Caddy) esiste solo sulla versione HTTPS:
- * sulla versione HTTP i suoi pulsanti non compaiono.
- * Lo stato parte da false e si aggiorna dopo il montaggio, per non creare
- * differenze tra rendering lato server e lato browser.
+ * Il viewer remoto (/viewer, servito da Caddy) è sempre disponibile:
+ * su HTTPS usa i percorsi relativi (/viewer/...), su HTTP punta alla versione HTTPS.
  */
 export function useViewerAvailable(): boolean {
   const [available, setAvailable] = useState(false);
-  useEffect(() => { setAvailable(window.location.protocol === 'https:'); }, []);
+  useEffect(() => { setAvailable(true); }, []);
   return available;
+}
+
+function viewerBase(): string {
+  if (typeof window !== 'undefined' && window.location.protocol !== 'https:') {
+    return HTTPS_VIEWER_ORIGIN;
+  }
+  return '';
+}
+
+/** Indirizzo della home del viewer o dei suoi sottopercorsi (es. /viewer/ o /viewer/files). */
+export function viewerPath(path = '/viewer/'): string {
+  return `${viewerBase()}${path}`;
+}
+
+/** Segnalibro aperto nel viewer remoto. */
+export function viewerBookmarkHref(bookmarkId: string, back = '/bookmarks'): string {
+  return `${viewerBase()}/viewer/view?id=${encodeURIComponent(bookmarkId)}&back=${encodeURIComponent(back)}`;
 }
 
 /**
@@ -19,10 +36,10 @@ export function useViewerAvailable(): boolean {
  * back = pagina di Linko a cui torna la ✕ del viewer.
  */
 export function viewerSourceHref(sourceId: string, back = '/updates'): string {
-  return `/viewer/view?source=${encodeURIComponent(sourceId)}&back=${encodeURIComponent(back)}`;
+  return `${viewerBase()}/viewer/view?source=${encodeURIComponent(sourceId)}&back=${encodeURIComponent(back)}`;
 }
 
 /** Elemento di Aggiornamenti (il link aggiornato) aperto nel viewer remoto. */
 export function viewerItemHref(itemId: string, back = '/updates'): string {
-  return `/viewer/view?item=${encodeURIComponent(itemId)}&back=${encodeURIComponent(back)}`;
+  return `${viewerBase()}/viewer/view?item=${encodeURIComponent(itemId)}&back=${encodeURIComponent(back)}`;
 }

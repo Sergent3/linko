@@ -12,6 +12,13 @@ const envSchema = z.object({
   JWT_REFRESH_EXPIRY_DAYS: z.coerce.number().default(365),
   // Chiave AES-256 in base64 per i cookie dei siti (SiteCredential)
   WATCH_SECRET_KEY: z.string().min(40),
+  // Tor (servizio "tor" di docker-compose): copertine dei siti .onion
+  TOR_SOCKS_HOST: z.string().default('tor'),
+  TOR_SOCKS_PORT: z.coerce.number().int().default(9050),
+  // Riassunti degli aggiornamenti (facoltativo: senza chiave il pulsante dà errore)
+  DEEPSEEK_API_KEY: z.string().optional(),
+  DEEPSEEK_BASE_URL: z.string().url().default('https://api.deepseek.com'),
+  DEEPSEEK_MODEL: z.string().default('deepseek-chat'),
 });
 
 const parsed = envSchema.safeParse(process.env);

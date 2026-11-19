@@ -3,16 +3,18 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { Bookmark, Download, HardDriveDownload, KeyRound, LogOut, MonitorSmartphone, Puzzle, Rss, Search, Upload } from 'lucide-react';
+import { Bookmark, Check, Download, HardDriveDownload, KeyRound, Laptop, Lock, LogOut, MonitorSmartphone, Moon, Puzzle, Rss, Search, Sun, Upload, UserRound } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useUI } from '@/components/ui/UIProvider';
 import { bookmarks as bookmarksApi, watchApi } from '@/lib/api';
-import { useViewerAvailable } from '@/lib/viewer';
+import { useViewerAvailable, viewerPath } from '@/lib/viewer';
+import { applyTheme, getThemeChoice, watchSystemTheme, type ThemeChoice } from '@/lib/theme';
 import NotificationBell from './NotificationBell';
+import HiddenSectionsModal from './HiddenSectionsModal';
 
 /** Evento con cui le pagine aggiornano il contatore "Aggiornamenti" senza ricaricarlo. */
 export const WATCH_UNREAD_EVENT = 'linko:watch-unread';
-/** Evento che apre la ricerca rapida (CommandPalette) della pagina Segnalibri. */
+/** Evento che apre la ricerca rapida (CommandPalette): quella della pagina Segnalibri o quella globale. */
 export const OPEN_PALETTE_EVENT = 'linko:open-palette';
 /** Evento: gli accessi ai siti sono cambiati, ricaricare il conteggio degli scaduti. */
 export const CREDENTIALS_CHANGED_EVENT = 'linko:credentials-changed';
@@ -22,6 +24,12 @@ const NAV = [
   { href: '/updates', label: 'Aggiornamenti', icon: Rss },
 ] as const;
 
+const THEMES: { id: ThemeChoice; label: string; icon: typeof Sun }[] = [
+  { id: 'light', label: 'Chiaro', icon: Sun },
+  { id: 'dark', label: 'Scuro', icon: Moon },
+  { id: 'system', label: 'Sistema', icon: Laptop },
+];
+
 export default function AppHeader() {
   const pathname = usePathname();
   const { user, logout } = useAuth();
@@ -29,14 +37,20 @@ export default function AppHeader() {
   const [unread, setUnread] = useState(0);
   const [expired, setExpired] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [hiddenOpen, setHiddenOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeChoice>('dark');
   const viewerAvailable = useViewerAvailable();
   const menuRef = useRef<HTMLDivElement>(null);
+
+  // Tema: scelta salvata + con 'system' segue il dispositivo mentre l'app è aperta
+  useEffect(() => setTheme(getThemeChoice()), []);
+  useEffect(() => (theme === 'system' ? watchSystemTheme(() => applyTheme('system')) : undefined), [theme]);
 
   // Contatore non letti: all'avvio, ogni minuto e quando una pagina lo comunica
   useEffect(() => {
     const load = () => watchApi.sources()
-      // Le fonti in riepilogo giornaliero non contano: arrivano una volta al giorno
-      .then((list) => setUnread(list.reduce((n, s) => n + (s.delivery === 'DIGEST' ? 0 : s.unreadCount), 0)))
+      // Non contano le fonti in riepilogo giornaliero (arrivano una volta al giorno) né le categorie escluse da "Tutti" né i tipi di fonte spenti
+      .then((list) => setUnread(list.reduce((n, s) => n + (s.delivery === 'DIGEST' || s.hiddenFromAll || s.typeOff ? 0 : s.unreadCount), 0)))
       .catch(() => {});
     load();
     const t = setInterval(load, 60_000);
@@ -73,7 +87,6 @@ export default function AppHeader() {
   }
 
   const initials = (user?.email ?? '?').slice(0, 2).toUpperCase();
-  const onBookmarks = pathname.startsWith('/bookmarks');
 
   return (
     <header className="app-header">
@@ -100,24 +113,22 @@ export default function AppHeader() {
 
       <div className="flex-1" />
 
-      {onBookmarks && (
-        <button
-          type="button"
-          className="btn btn-secondary hidden md:inline-flex"
-          style={{ width: 220, justifyContent: 'flex-start', fontWeight: 400, color: 'var(--text-faint)' }}
-          onClick={() => window.dispatchEvent(new Event(OPEN_PALETTE_EVENT))}
-        >
-          <Search size={14} aria-hidden="true" />
-          <span className="flex-1 text-left">Ricerca rapida…</span>
-          <kbd className="text-[11px] text-fg-faint border border-line rounded px-1.5">Ctrl&nbsp;K</kbd>
-        </button>
-      )}
+      <button
+        type="button"
+        className="btn btn-secondary hidden md:inline-flex"
+        style={{ width: 220, justifyContent: 'flex-start', fontWeight: 400, color: 'var(--text-faint)' }}
+        onClick={() => window.dispatchEvent(new Event(OPEN_PALETTE_EVENT))}
+      >
+        <Search size={14} aria-hidden="true" />
+        <span className="flex-1 text-left">Ricerca rapida…</span>
+        <kbd className="text-[11px] text-fg-faint border border-line rounded px-1.5">Ctrl&nbsp;K</kbd>
+      </button>
 
       <NotificationBell />
 
       {viewerAvailable && (
         // <a> e non <Link>: /viewer non fa parte dell'app Next
-        <a href="/viewer/" className="icon-btn" title="Viewer remoto" aria-label="Apri il viewer remoto">
+        <a href={viewerPath('/viewer/')} className="icon-btn" title="Viewer remoto" aria-label="Apri il viewer remoto">
           <MonitorSmartphone size={18} aria-hidden="true" />
         </a>
       )}
@@ -145,6 +156,9 @@ export default function AppHeader() {
           <div className="menu right-0 mt-2" role="menu">
             <div className="px-2.5 py-2 text-xs text-fg-faint truncate" title={user?.email}>{user?.email}</div>
             <div className="menu-sep" />
+            <Link href="/account" className="menu-item" role="menuitem" onClick={() => setMenuOpen(false)}>
+              <UserRound size={15} aria-hidden="true" /> Account e sicurezza
+            </Link>
             <Link href="/access" className="menu-item" role="menuitem" onClick={() => setMenuOpen(false)}>
               <KeyRound size={15} aria-hidden="true" /> Accessi ai siti
               {expired > 0 && (
@@ -156,7 +170,7 @@ export default function AppHeader() {
             </Link>
             {viewerAvailable && (
               // File scaricati nel viewer remoto: stanno sul VPS, la pagina è del viewer
-              <a href="/viewer/files" className="menu-item" role="menuitem" onClick={() => setMenuOpen(false)}>
+              <a href={viewerPath('/viewer/files')} className="menu-item" role="menuitem" onClick={() => setMenuOpen(false)}>
                 <HardDriveDownload size={15} aria-hidden="true" /> File scaricati (viewer)
               </a>
             )}
@@ -166,6 +180,24 @@ export default function AppHeader() {
             <button type="button" className="menu-item" role="menuitem" onClick={exportHtml}>
               <Download size={15} aria-hidden="true" /> Esporta in HTML
             </button>
+            <button type="button" className="menu-item" role="menuitem" onClick={() => { setMenuOpen(false); setHiddenOpen(true); }}>
+              <Lock size={15} aria-hidden="true" /> Sezioni nascoste
+            </button>
+            <div className="menu-sep" />
+            <div className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-semibold uppercase tracking-wide text-fg-faint">Tema</div>
+            {THEMES.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                className="menu-item"
+                role="menuitemradio"
+                aria-checked={theme === id}
+                onClick={() => { setTheme(id); applyTheme(id); }}
+              >
+                <Icon size={15} aria-hidden="true" /> {label}
+                {theme === id && <Check size={14} aria-hidden="true" className="ml-auto" style={{ color: 'var(--accent-text)' }} />}
+              </button>
+            ))}
             <div className="menu-sep" />
             <button type="button" className="menu-item menu-item-danger" role="menuitem" onClick={logout}>
               <LogOut size={15} aria-hidden="true" /> Esci
@@ -173,6 +205,8 @@ export default function AppHeader() {
           </div>
         )}
       </div>
+
+      {hiddenOpen && <HiddenSectionsModal onClose={() => setHiddenOpen(false)} />}
     </header>
   );
 }

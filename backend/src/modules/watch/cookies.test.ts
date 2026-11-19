@@ -2,6 +2,67 @@ import { describe, expect, it } from 'vitest';
 import { cleanUserAgent, CookieInputError, domainOf, parseCookieInput } from './cookies';
 import { decrypt, encrypt, loadKey } from '../../utils/secret-box';
 
+describe('parseCookieInput: comando curl', () => {
+  const UA = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0';
+
+  it('Chrome: cookie in -b e User-Agent in -H', () => {
+    const r = parseCookieInput(
+      `curl 'https://esempio.it/forum/' \\\n  -H 'accept: text/html' \\\n  -b 'a=1; b=x%2Cy' \\\n  -H 'user-agent: ${UA}'`,
+      'esempio.it',
+    );
+    expect(r.header).toBe('a=1; b=x%2Cy');
+    expect(r.names).toEqual(['a', 'b']);
+    expect(r.userAgent).toBe(UA);
+  });
+
+  it('Firefox: intestazioni con maiuscole e --compressed', () => {
+    const r = parseCookieInput(
+      `curl 'https://www.esempio.it/' --compressed -H 'User-Agent: ${UA}' -H 'Cookie: a=1; b=2' -H 'Referer: https://altro.it/'`,
+      'esempio.it',
+    );
+    expect(r.header).toBe('a=1; b=2');
+    expect(r.userAgent).toBe(UA);
+  });
+
+  it("virgolette doppie, $'…' e --cookie / --user-agent / --url", () => {
+    expect(parseCookieInput(`curl "https://esempio.it/" -H "Cookie: a=\\"1\\""`, 'esempio.it').header).toBe('a="1"');
+    expect(parseCookieInput(`curl 'https://esempio.it/' -b $'a=it\\'s; b=\\x41'`, 'esempio.it').header).toBe("a=it's; b=A");
+    const r = parseCookieInput(`curl --url https://esempio.it/ --cookie 'a=1' --user-agent 'Test/1'`, 'esempio.it');
+    expect(r).toMatchObject({ header: 'a=1', userAgent: 'Test/1' });
+  });
+
+  it('"Copia come cURL (cmd)" di Windows', () => {
+    const r = parseCookieInput(
+      'curl ^"https://esempio.it/^" ^\n  -H ^"accept: */*^" ^\n  -b ^"a=1; b=2%^3D^" ^\n  -H ^"user-agent: Test/1^"',
+      'esempio.it',
+    );
+    expect(r).toMatchObject({ header: 'a=1; b=2%3D', userAgent: 'Test/1' });
+  });
+
+  it('"Copia come cURL (cmd)" di Brave: --url, ^%^, ^\\^" e righe con CRLF', () => {
+    const r = parseCookieInput(
+      [
+        'curl --url ^"https://esempio.it/^" ^',
+        '  -H ^"sec-ch-ua: ^\\^"Brave^\\^";v=^\\^"156^\\^"^" ^',
+        '  -b ^"a=1; user=12^%^2Cabc^" ^',
+        '  -H ^"user-agent: Mozilla/5.0 ^(Windows NT 10.0^) Chrome/156.0.0.0^"',
+      ].join('\r\n'),
+      'esempio.it',
+    );
+    expect(r).toMatchObject({ header: 'a=1; user=12%2Cabc', userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/156.0.0.0' });
+  });
+
+  it('rifiuta un comando di un altro sito, senza cookie o troncato', () => {
+    expect(() => parseCookieInput(`curl 'https://altro.it/' -b 'a=1'`, 'esempio.it')).toThrow(/altro\.it/);
+    expect(() => parseCookieInput(`curl 'https://esempio.it/'`, 'esempio.it')).toThrow(/non ci sono cookie/);
+    expect(() => parseCookieInput(`curl 'https://esempio.it/' -b 'a=1`, 'esempio.it')).toThrow(/incompleto/);
+  });
+
+  it('non lascia passare a capo nei cookie', () => {
+    expect(() => parseCookieInput(`curl 'https://esempio.it/' -b $'a=1\\r\\nX: y'`, 'esempio.it')).toThrow(CookieInputError);
+  });
+});
+
 describe('domainOf', () => {
   it('ricava il dominio senza www', () => {
     expect(domainOf('https://www.SimpCity.cr/forums/')).toBe('simpcity.cr');

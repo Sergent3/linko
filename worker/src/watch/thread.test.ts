@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { latestUrl, parseThread, threadBase } from './thread';
+import { latestUrl, parseThread, previousPageUrl, threadBase } from './thread';
 
 const post = (id: number, author: string, body: string, time = '2026-10-12T10:00:00+0200') => `
   <article class="message message--post js-post" data-author="${author}" data-content="post-${id}" id="js-post-${id}">
@@ -47,5 +47,17 @@ describe('parseThread', () => {
   it('null se la pagina non ha post (es. login richiesto) o non è un thread', () => {
     expect(parseThread('<html><body>Devi accedere</body></html>', 'https://simpcity.cr/threads/x.1/')).toBeNull();
     expect(parseThread(PAGE, 'https://simpcity.cr/')).toBeNull();
+  });
+});
+
+describe('previousPageUrl', () => {
+  it('dalla pagina N alla N-1, e dalla 2 alla prima', () => {
+    expect(previousPageUrl('https://forum.example/threads/nome.123/page-12')).toBe('https://forum.example/threads/nome.123/page-11');
+    expect(previousPageUrl('https://forum.example/threads/nome.123/page-12#post-9')).toBe('https://forum.example/threads/nome.123/page-11');
+    expect(previousPageUrl('https://forum.example/threads/nome.123/page-2')).toBe('https://forum.example/threads/nome.123/');
+  });
+  it('prima pagina o indirizzo che non è una discussione: nessuna', () => {
+    expect(previousPageUrl('https://forum.example/threads/nome.123/')).toBeNull();
+    expect(previousPageUrl('https://forum.example/forums/sezione.4/page-3')).toBeNull();
   });
 });

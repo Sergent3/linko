@@ -10,17 +10,29 @@ import dns from 'dns/promises';
 import net from 'net';
 import axios from 'axios';
 import { config } from '../config';
-import { isBlockedError, isBlockedStatus, proxyAgent, proxyAvailable, rememberedProxy, rememberProxy } from './proxy';
+import {
+  isBlockedError, isBlockedStatus, isProxyFailure, markProxyDown, proxyAgent, proxyAvailable,
+  rememberedProxy, rememberedTor, rememberProxy, rememberTor, torAgent,
+} from './proxy';
 
 export const SCRAPING_HEADERS = {
   'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    // Versione recente: molti siti chiudono la connessione ai Chrome vecchi di anni (bot)
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'it-IT,it;q=0.9,en;q=0.8',
 };
 
+// Alcuni siti (Ghost, WordPress…) fanno content-negotiation: con Accept text/html
+// servono la pagina invece del feed, anche su /rss/. Per gli URL da feed chiediamo XML.
+const FEED_PATH = /(?:\/(?:rss|feed|atom)(?:\/|$)|\.(?:rss|xml|atom)(?:$|\?)|[?&](?:feed|rss)=)/i;
+const FEED_ACCEPT = 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*';
+
 const MAX_REDIRECTS = 5;
-const MAX_BYTES = 5 * 1024 * 1024;
+// Alcuni feed riportano il testo completo di ogni articolo (Elastic Security Labs: ~8 MB)
+const MAX_BYTES = 16 * 1024 * 1024;
+// Tor è lento: i circuiti nuovi richiedono spesso 15-30 s
+const TOR_TIMEOUT_MS = 45_000;
 
 /** Messaggio comprensibile per un codice HTTP di errore (mostrato nel wizard e nella fonte). */
 export function httpErrorMessage(status: number, what = 'La pagina'): string {
@@ -65,8 +77,16 @@ export function isPrivateAddress(ip: string): boolean {
   return true; // formato sconosciuto: meglio bloccare
 }
 
-/** Verifica che l'URL sia http(s) e che tutti gli IP risolti siano pubblici. */
-export async function assertPublicUrl(raw: string): Promise<URL> {
+export function isOnion(host: string): boolean {
+  return host.endsWith('.onion');
+}
+
+/**
+ * Verifica che l'URL sia http(s) e che tutti gli IP risolti siano pubblici.
+ * allowOnion: i .onion esistono solo dentro Tor (nessun DNS, nessun indirizzo interno
+ * raggiungibile), si accettano dove poi si scarica solo attraverso Tor.
+ */
+export async function assertPublicUrl(raw: string, { allowOnion = false } = {}): Promise<URL> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -75,7 +95,10 @@ export async function assertPublicUrl(raw: string): Promise<URL> {
   }
   if (!['http:', 'https:'].includes(url.protocol)) throw new BlockedUrlError('Solo http e https');
   const host = url.hostname.replace(/^\[|\]$/g, '');
-  if (host.endsWith('.onion')) throw new BlockedUrlError('Siti .onion non supportati');
+  if (isOnion(host)) {
+    if (allowOnion) return url;
+    throw new BlockedUrlError('Siti .onion non supportati');
+  }
 
   const addresses = net.isIP(host) ? [host] : (await dns.lookup(host, { all: true })).map((r) => r.address);
   const blocked = (ip: string) => isPrivateAddress(ip) || config.WATCH_BLOCKED_IPS.includes(ip);
@@ -146,6 +169,84 @@ function rememberedBrowser(host: string): boolean {
   return true;
 }
 
+type Route = 'direct' | 'proxy' | 'tor';
+const ROUTE_NAMES: Record<Route, string> = { direct: 'diretta', proxy: 'proxy residenziale', tor: 'Tor' };
+
+function getVia(url: URL, headers: Record<string, string>, via: Route) {
+  const agent = via === 'proxy' ? proxyAgent() : via === 'tor' ? torAgent() : undefined;
+  return axios.get<ArrayBuffer>(url.toString(), {
+    headers,
+    timeout: via === 'tor' ? Math.max(config.SCRAPING_TIMEOUT_MS, TOR_TIMEOUT_MS) : config.SCRAPING_TIMEOUT_MS,
+    maxRedirects: 0,
+    maxContentLength: MAX_BYTES,
+    responseType: 'arraybuffer',
+    validateStatus: () => true,
+    ...(agent && { httpAgent: agent, httpsAgent: agent, proxy: false as const }),
+  });
+}
+
+/**
+ * GET di un singolo hop: diretta, poi proxy residenziale, poi Tor quando il sito
+ * blocca il VPS; un dominio passato da un'uscita di riserva riparte da quella.
+ * Proxy e Tor solo su https (o senza cookie): in chiaro leggerebbero la sessione.
+ */
+async function getWithFallback(url: URL, headers: Record<string, string>, withCookie: boolean) {
+  // .onion: solo Tor, cifrato da un capo all'altro anche in http (nessuna uscita in chiaro)
+  if (isOnion(url.hostname)) return getVia(url, headers, 'tor');
+  const relayOk = url.protocol === 'https:' || !withCookie;
+  const routes: Route[] = ['direct'];
+  if (relayOk && proxyAvailable()) routes.push('proxy');
+  if (relayOk) routes.push('tor');
+  // Prima l'uscita che ha funzionato di recente per questo dominio
+  const preferred: Route = routes.includes('proxy') && rememberedProxy(url.hostname)
+    ? 'proxy'
+    : relayOk && rememberedTor(url.hostname) ? 'tor' : 'direct';
+  const order = [preferred, ...routes.filter((r) => r !== preferred)];
+
+  const get = (via: Route) => getVia(url, headers, via);
+
+  // Prima risposta "bloccata" ricevuta: se nessuna uscita passa, è quella che si restituisce
+  // (la pagina di verifica della diretta serve a decidere se aprire il browser)
+  let first: Awaited<ReturnType<typeof get>> | undefined;
+  let firstErr: unknown;
+  let reason: string | undefined;
+  for (const via of order) {
+    if (via === 'proxy' && !proxyAvailable()) continue;
+    let res;
+    try {
+      res = await get(via);
+    } catch (err) {
+      if (via === 'proxy' && isProxyFailure(err)) markProxyDown((err as Error).message);
+      // Errori non legati al blocco (es. DNS del sito) dalla diretta: inutile insistere
+      else if (via === 'direct' && !isBlockedError(err)) throw err;
+      firstErr ??= err;
+      reason ??= (err as { code?: string }).code ?? 'errore di rete';
+      continue;
+    }
+    if (via === 'proxy' && isProxyFailure(res.status)) {
+      markProxyDown(`HTTP ${res.status}`);
+      reason ??= 'proxy HTTP 407';
+      continue;
+    }
+    // 503: anche la verifica di Cloudflare risponde così
+    const blocked = isBlockedStatus(res.status) || res.status === 503;
+    if (via === 'direct' ? !blocked : res.status < 400) {
+      if (via !== preferred) {
+        console.log(`[watch] ${url.hostname}: ${ROUTE_NAMES[preferred]} non passa (${reason}), uso ${ROUTE_NAMES[via]}`);
+        if (via === 'proxy') rememberProxy(url.hostname);
+        if (via === 'tor') rememberTor(url.hostname);
+        if (via !== 'direct') needsBrowser.delete(url.hostname);
+      }
+      return res;
+    }
+    reason ??= `HTTP ${res.status}`;
+    // Anche se la diretta non è stata provata per prima (un 502 del proxy non deve nascondere la verifica)
+    if (via === 'direct' || !first) first = res;
+  }
+  if (first) return first;
+  throw firstErr;
+}
+
 /**
  * GET con redirect seguiti a mano, controllando ogni hop.
  * Se il dominio di un hop ha un accesso salvato, invia il suo cookie (e User-Agent);
@@ -157,10 +258,12 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
   const jars = new Map<string, Map<string, string>>();
   let current = rawUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const url = await assertPublicUrl(current);
+    const url = await assertPublicUrl(current, { allowOnion: true });
+    // Il browser automatico non passa da Tor: per i .onion solo il download diretto via Tor
+    const onion = isOnion(url.hostname);
     // Dominio passato bene dal proxy residenziale: prima di nuovo col proxy, il browser
     // automatico viene riconosciuto dagli anti-bot (DDoS-Guard) anche da IP residenziale
-    if (rememberedBrowser(url.hostname) && !(proxyAvailable() && rememberedProxy(url.hostname))) {
+    if (!onion && rememberedBrowser(url.hostname) && !(proxyAvailable() && rememberedProxy(url.hostname))) {
       const { browserAvailable, fetchWithBrowser } = await import('./browser');
       if (browserAvailable()) return fetchWithBrowser(url.toString(), auths);
     }
@@ -171,41 +274,12 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
       jars.set(auth.id, jar);
     }
     const headers: Record<string, string> = { ...SCRAPING_HEADERS };
+    if (FEED_PATH.test(url.pathname + url.search)) headers.Accept = FEED_ACCEPT;
     if (auth && jar) {
       headers.Cookie = [...jar].map(([n, v]) => `${n}=${v}`).join('; ');
       if (auth.userAgent) headers['User-Agent'] = auth.userAgent;
     }
-    // Proxy residenziale solo su https (o senza cookie): in chiaro il proxy leggerebbe la sessione
-    const proxyOk = proxyAvailable() && (url.protocol === 'https:' || !auth);
-    const get = (viaProxy: boolean) => axios.get<ArrayBuffer>(url.toString(), {
-      headers,
-      timeout: config.SCRAPING_TIMEOUT_MS,
-      maxRedirects: 0,
-      maxContentLength: MAX_BYTES,
-      responseType: 'arraybuffer',
-      validateStatus: () => true,
-      ...(viaProxy && { httpAgent: proxyAgent(), httpsAgent: proxyAgent(), proxy: false as const }),
-    });
-    let viaProxy = proxyOk && rememberedProxy(url.hostname);
-    let res;
-    try {
-      res = await get(viaProxy);
-    } catch (err) {
-      if (viaProxy || !proxyOk || !isBlockedError(err)) throw err;
-      viaProxy = true;
-      res = await get(true);
-      rememberProxy(url.hostname);
-    }
-    // 503: anche la verifica di Cloudflare risponde così
-    if (!viaProxy && proxyOk && (isBlockedStatus(res.status) || res.status === 503)) {
-      const retry = await get(true).catch(() => null);
-      if (retry && retry.status < 400) {
-        console.log(`[watch] ${url.hostname} blocca il VPS (HTTP ${res.status}): uso il proxy residenziale`);
-        rememberProxy(url.hostname);
-        needsBrowser.delete(url.hostname);
-        res = retry;
-      }
-    }
+    const res = await getWithFallback(url, headers, !!auth);
     const setCookie = res.headers['set-cookie'];
     if (jar && Array.isArray(setCookie)) {
       for (const c of setCookie) {
@@ -219,7 +293,7 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
       continue;
     }
     const html = decodeBody(Buffer.from(res.data ?? new ArrayBuffer(0)), String(res.headers['content-type'] ?? ''));
-    if (res.status >= 400) {
+    if (res.status >= 400 && !onion) {
       const { browserAvailable, fetchWithBrowser, isChallenge } = await import('./browser');
       if (browserAvailable() && isChallenge(res.status, res.headers as Record<string, unknown>, html)) {
         needsBrowser.set(url.hostname, Date.now() + BROWSER_MEMORY_MS);

@@ -38,6 +38,14 @@ TOKEN=$(printf '%s' "$REG" | python3 -c 'import json,sys; print(json.load(sys.st
 curl -sf -o /dev/null -X POST "$API/watch/sources" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"name":"War on the Rocks","url":"https://warontherocks.com/","feedUrl":"https://warontherocks.com/feed/","category":"Notizie"}'
 
+# Cartella madre con una sottocartella che contiene un segnalibro (vista a sottocartelle)
+PARENT=$(curl -sf -X POST "$API/folders" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"name":"Difesa"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+CHILD=$(curl -sf -X POST "$API/folders" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "{\"name\":\"Militare\",\"parentId\":\"$PARENT\"}" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -sf -o /dev/null -X POST "$API/bookmarks" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"url\":\"https://warontherocks.com/\",\"title\":\"War on the Rocks\",\"folderId\":\"$CHILD\"}"
+
 # Playwright è installato da npx nell'immagine del servizio browser
 PW=$(docker exec "$BROWSER" sh -c 'dirname "$(find /root/.npm/_npx -path "*node_modules/playwright-core/package.json" | head -1)"')
 [ -n "$PW" ] || { echo "playwright-core non trovato in $BROWSER"; exit 1; }

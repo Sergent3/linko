@@ -1,17 +1,35 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { BookmarkPlus, Circle, ExternalLink, X } from 'lucide-react';
+import { BookmarkPlus, Circle, ExternalLink, Languages, MonitorSmartphone, RefreshCw, Sparkles, X } from 'lucide-react';
 import { watchApi } from '@/lib/api';
-import type { WatchItem, WatchItemContent } from '@/types/api';
+import { translateHtml, translateTexts } from '@/lib/translate';
+import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
+import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
+import { ItemTags } from '@/components/updates/SearchChips';
+import { ITEM_TAGGED_EVENT, OPEN_CHIP_EVENT, type ItemTaggedDetail } from '@/components/updates/SelectionTagger';
+import type { ItemTag, WatchItem, WatchItemContent } from '@/types/api';
 
 const fmtDate = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 // Contenuti già scaricati in questa sessione: tornare su un elemento è immediato
 const cache = new Map<string, WatchItemContent>();
+// Traduzioni già fatte in questa sessione, per elemento
+interface Translation { title: string; html: string; from: string | null }
+const translations = new Map<string, Translation>();
+// Riassunti già chiesti in questa sessione, per elemento
+type Summary = { bullets: string[]; conclusion: string };
+const summaries = new Map<string, Summary>();
+
+const languageName = new Intl.DisplayNames(['it'], { type: 'language' });
+function langLabel(code: string | null): string {
+  try { return code ? languageName.of(code) ?? code : 'un\'altra lingua'; } catch { return code ?? 'un\'altra lingua'; }
+}
 
 interface Props {
   item: WatchItem;
+  /** Pagina di Linko a cui torna la ✕ del viewer remoto (di default quella aperta adesso). */
+  viewerBack?: string;
   onClose: () => void;
   onSave: (item: WatchItem) => void;
   onMarkUnread: (item: WatchItem) => void;
@@ -22,11 +40,41 @@ interface Props {
  * corpo dell'articolo, scaricati dal worker con i cookie del sito e ripuliti
  * dal backend (niente script, stili o iframe).
  */
-export default function ItemPreview({ item, onClose, onSave, onMarkUnread }: Props) {
+/** Pagina aperta adesso (percorso e filtri), per tornarci dal viewer. */
+function backHere(): string {
+  return typeof window === 'undefined' ? '/updates' : window.location.pathname + window.location.search;
+}
+
+export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkUnread }: Props) {
+  const viewerAvailable = useViewerAvailable();
   const [content, setContent] = useState<WatchItemContent | null>(cache.get(item.id) ?? null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(!cache.has(item.id));
   const bodyRef = useRef<HTMLDivElement>(null);
+  // Tag messi a mano: anche quelli aggiunti mentre l'anteprima è aperta
+  const [tags, setTags] = useState<ItemTag[]>(item.tags ?? []);
+  useEffect(() => { setTags(item.tags ?? []); }, [item.id, item.tags]);
+  useEffect(() => {
+    const tagged = (e: Event) => {
+      const { itemId, tag } = (e as CustomEvent<ItemTaggedDetail>).detail;
+      if (itemId === item.id) setTags((prev) => (prev.some((t) => t.id === tag.id) ? prev : [...prev, tag]));
+    };
+    window.addEventListener(ITEM_TAGGED_EVENT, tagged);
+    return () => window.removeEventListener(ITEM_TAGGED_EVENT, tagged);
+  }, [item.id]);
+  const [translation, setTranslation] = useState<Translation | null>(translations.get(item.id) ?? null);
+  const [showTranslation, setShowTranslation] = useState(translations.has(item.id));
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState('');
+  const [summary, setSummary] = useState<Summary | null>(summaries.get(item.id) ?? null);
+  const [summarizing, setSummarizing] = useState(false);
+  const [summaryError, setSummaryError] = useState('');
+
+  useEffect(() => {
+    setSummary(summaries.get(item.id) ?? null);
+    setSummaryError('');
+    setSummarizing(false);
+  }, [item.id]);
 
   useEffect(() => {
     bodyRef.current?.scrollTo({ top: 0 });
@@ -53,15 +101,98 @@ export default function ItemPreview({ item, onClose, onSave, onMarkUnread }: Pro
 
   const when = content?.publishedAt ?? item.publishedAt ?? item.firstSeenAt;
   // Per i post di una discussione il titolo dell'elemento è "autore: testo": meglio quello della discussione
-  const heading = item.source.mode === 'THREAD' && content?.title ? content.title : item.title;
+  const originalHeading = item.source.mode === 'THREAD' && content?.title ? content.title : item.title;
+  const translated = showTranslation && translation;
+  const heading = translated ? translation.title : originalHeading;
+  const html = translated ? translation.html : content?.html ?? '';
+
+  async function toggleTranslation() {
+    if (translation) { setShowTranslation((v) => !v); return; }
+    if (!content) return;
+    setTranslating(true);
+    setTranslateError('');
+    try {
+      const [body, title] = await Promise.all([translateHtml(content.html), translateTexts([originalHeading])]);
+      const t = { title: title.texts[0], html: body.html, from: body.from ?? title.from };
+      translations.set(item.id, t);
+      setTranslation(t);
+      setShowTranslation(true);
+    } catch (err) {
+      setTranslateError(`Traduzione non riuscita: ${(err as Error).message}`);
+    } finally {
+      setTranslating(false);
+    }
+  }
+
+  async function requestSummary(force = false) {
+    if (summarizing) return;
+    if (summary && !force) { setSummary(null); return; }
+    const id = item.id;
+    setSummarizing(true);
+    setSummaryError('');
+    try {
+      const res = await watchApi.itemSummary(id, content?.html || undefined, force);
+      const next: Summary = { bullets: res.bullets, conclusion: res.conclusion };
+      summaries.set(id, next);
+      if (id === item.id) setSummary(next);
+    } catch (err) {
+      if (id === item.id) setSummaryError(`Riassunto non riuscito: ${(err as Error).message}`);
+    } finally {
+      if (id === item.id) setSummarizing(false);
+    }
+  }
 
   return (
     <aside className="item-preview" aria-label="Anteprima">
       <div className="item-preview-bar">
         <span className="text-xs text-fg-faint truncate flex-1">{item.source.name}</span>
+        {content && content.html.trim() && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={toggleTranslation}
+            disabled={translating}
+            aria-pressed={!!translated}
+            aria-label={translated ? 'Mostra l\'originale' : 'Traduci in italiano'}
+            title={translated ? 'Mostra l\'originale (t)' : 'Traduci in italiano (t)'}
+            data-translate-toggle
+          >
+            {translating
+              ? <span className="spinner" style={{ width: 14, height: 14 }} aria-hidden="true" />
+              : <Languages size={16} aria-hidden="true" style={translated ? { color: 'var(--accent-text)' } : undefined} />}
+          </button>
+        )}
+        {content && content.html.trim() && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => requestSummary()}
+            disabled={summarizing}
+            aria-pressed={!!summary}
+            aria-label={summary ? 'Nascondi il riassunto' : 'Riassunto a punti con AI'}
+            title={summary ? 'Nascondi il riassunto (r)' : 'Riassunto a punti con AI (r)'}
+            data-summary-toggle
+          >
+            {summarizing
+              ? <span className="spinner" style={{ width: 14, height: 14 }} aria-hidden="true" />
+              : <Sparkles size={16} aria-hidden="true" style={summary ? { color: 'var(--accent-text)' } : undefined} />}
+          </button>
+        )}
+        {viewerAvailable && (
+          <a
+            href={viewerItemHref(item.id, viewerBack ?? backHere())}
+            className="icon-btn"
+            aria-label="Apri nel viewer remoto"
+            title="Apri nel viewer remoto (v)"
+            data-viewer-open
+          >
+            <MonitorSmartphone size={16} aria-hidden="true" />
+          </a>
+        )}
         <a href={item.url} target="_blank" rel="noopener noreferrer" className="icon-btn" aria-label="Apri sul sito" title="Apri sul sito (o)">
           <ExternalLink size={16} aria-hidden="true" />
         </a>
+        <ProxyOpenButton url={item.url} size={16} />
         {!item.savedBookmarkId && (
           <button type="button" className="icon-btn" onClick={() => onSave(item)} aria-label="Salva tra i segnalibri" title="Salva tra i segnalibri (s)">
             <BookmarkPlus size={16} aria-hidden="true" />
@@ -75,14 +206,64 @@ export default function ItemPreview({ item, onClose, onSave, onMarkUnread }: Pro
         </button>
       </div>
 
-      <div className="item-preview-body" ref={bodyRef}>
+      {/* data-tag-item: selezionando una parola del titolo o del testo la si può taggare */}
+      <div className="item-preview-body" ref={bodyRef} data-tag-item={item.id}>
         <h2 className="text-lg font-semibold text-fg-strong leading-snug">
-          <a href={item.url} target="_blank" rel="noopener noreferrer" className="hover:underline">{heading}</a>
+          <a href={item.url} target="_blank" rel="noopener noreferrer" className="hover:underline" draggable={false}>{heading}</a>
         </h2>
         <p className="text-xs text-fg-faint mt-1">
           {content?.author && <>{content.author} · </>}
           <time dateTime={when}>{fmtDate.format(new Date(when))}</time>
         </p>
+        {tags.length > 0 && (
+          <p className="flex flex-wrap gap-1 mt-2">
+            <ItemTags
+              itemId={item.id}
+              tags={tags}
+              onOpen={(t) => window.dispatchEvent(new CustomEvent<ItemTag>(OPEN_CHIP_EVENT, { detail: t }))}
+              onRemoved={(tagId) => setTags((prev) => prev.filter((t) => t.id !== tagId))}
+            />
+          </p>
+        )}
+        <a href={item.url} target="_blank" rel="noopener noreferrer" className="btn btn-primary btn-sm mt-3">
+          <ExternalLink size={14} aria-hidden="true" /> Apri il link
+        </a>
+        {translated && (
+          <p className="text-xs text-fg-muted mt-2" role="status">
+            {translation.from === 'it'
+              ? 'Il testo è già in italiano.'
+              : <>Tradotto da {langLabel(translation.from)} con Google Traduttore · </>}
+            {translation.from !== 'it' && (
+              <button type="button" className="underline text-accent-text" onClick={() => setShowTranslation(false)}>mostra l&apos;originale</button>
+            )}
+          </p>
+        )}
+        {translateError && <p className="text-xs mt-2" role="alert" style={{ color: 'var(--danger)' }}>{translateError}</p>}
+        {summarizing && !summary && (
+          <p className="text-xs text-fg-muted mt-3" role="status">Sto preparando il riassunto…</p>
+        )}
+        {summaryError && <p className="text-xs mt-2" role="alert" style={{ color: 'var(--danger)' }}>{summaryError}</p>}
+        {summary && (
+          <section className="item-summary" aria-label="Riassunto">
+            <div className="item-summary-head">
+              <Sparkles size={14} aria-hidden="true" />
+              <span className="flex-1">Riassunto AI</span>
+              <button type="button" className="icon-btn" onClick={() => requestSummary(true)} disabled={summarizing} aria-label="Rifai il riassunto" title="Rifai il riassunto">
+                {summarizing
+                  ? <span className="spinner" style={{ width: 12, height: 12 }} aria-hidden="true" />
+                  : <RefreshCw size={13} aria-hidden="true" />}
+              </button>
+            </div>
+            <ul>
+              {summary.bullets.map((b, i) => <li key={i}>{b}</li>)}
+            </ul>
+            {summary.conclusion && (
+              <p className="item-summary-conclusion">
+                <strong>Conclusione:</strong> {summary.conclusion}
+              </p>
+            )}
+          </section>
+        )}
 
         {loading && (
           <div className="flex justify-center py-10" aria-busy="true">
@@ -105,9 +286,10 @@ export default function ItemPreview({ item, onClose, onSave, onMarkUnread }: Pro
               // eslint-disable-next-line @next/next/no-img-element
               <img src={content.image} alt="" className="item-preview-cover" referrerPolicy="no-referrer" loading="lazy" />
             )}
-            {content.html.trim() ? (
-              // HTML ripulito dal backend (sanitize-html): solo testo, link, immagini e video
-              <div className="item-preview-content" dangerouslySetInnerHTML={{ __html: content.html }} />
+            {html.trim() ? (
+              // HTML ripulito dal backend (sanitize-html): solo testo, link, immagini e video.
+              // La traduzione cambia solo i nodi di testo (translateHtml)
+              <div className="item-preview-content" lang={translated ? 'it' : undefined} dangerouslySetInnerHTML={{ __html: html }} />
             ) : (
               <p className="text-sm text-fg-muted mt-4">Questa pagina non ha un testo leggibile in anteprima: aprila sul sito.</p>
             )}

@@ -26,25 +26,53 @@ import { extractItems, stableKeyUrl, suggestAreas, type ExtractedItem, type Sugg
 import { applyFilter, parseFilter } from '../watch/filter';
 import { feedCandidates, looksLikeFeed, parseFeed } from '../watch/feed';
 import { detectForum } from '../watch/platform';
-import { latestUrl, parseThread, threadBase } from '../watch/thread';
+import { latestUrl, parseThread, previousPageUrl, threadBase } from '../watch/thread';
+import { MAX_CATCHUP_PAGES, requestCatchUp, takeCatchUp } from '../watch/catchup';
 import { extractContent, type ItemContent } from '../watch/content';
 import { notifyNew, runDigests } from '../watch/notify';
 import { botUsername, findPrivateChat, sendMessage, TelegramError } from '../watch/telegram';
 import { decrypt, loadKey } from '../lib/secret-box';
 import { config } from '../config';
+import { acquireDomainSlot, releaseDomainSlot } from '../watch/domain-limit';
+import { handedOff, handOff } from '../watch/handoff';
 import { sendPush } from '../watch/push';
 import { bareHost, hostOf, isDomainMove, probeFor, recordMove, searchMovedDomain, shouldSearch } from '../watch/domain-move';
 
 export const WATCH_QUEUE = 'linko-watch';
+// Corsia dedicata alla sezione adulti (SimpCity + categoria 🔞 Adulti): limiter proprio,
+// così i controlli di quella sezione non restano dietro a tutte le altre fonti.
+export const WATCH_ADULT_QUEUE = 'linko-watch-adult';
+
+/** Filtro Prisma per la partizione: solo la sezione adulti, oppure tutto tranne quella. */
+function partitionWhere(partition: 'main' | 'adult') {
+  return partition === 'adult'
+    ? { category: config.ADULT_CATEGORY }
+    // `not` include anche le fonti senza categoria (category IS NULL)
+    : { category: { not: config.ADULT_CATEGORY } };
+}
+
+/**
+ * Rende una stringa “well-formed”: alcuni siti servono emoji con surrogate isolati
+ * (anche troncando un titolo a metà coppia) e Postgres/Prisma rifiutano l'intero insert.
+ */
+function wellFormed(s: string): string {
+  return Array.from(s, (c) => {
+    const cp = c.codePointAt(0)!;
+    return cp >= 0xd800 && cp <= 0xdfff ? '�' : c;
+  }).join('');
+}
 
 const TICK_BATCH = 100;
 // Minimo della frequenza adattiva: abbastanza per i forum veloci, senza martellare i siti
 const MIN_INTERVAL = 10;
 const MAX_FAILS = 5;
 const CHECK_RETENTION_DAYS = 30;
+// Dominio al completo: la fonte riprova tra 2-4 minuti, in momenti diversi
+const DOMAIN_BUSY_MIN_MS = 2 * 60_000;
+const DOMAIN_BUSY_SPREAD_MS = 2 * 60_000;
 
 export type WatchJobData =
-  | { type: 'tick' }
+  | { type: 'tick'; partition?: 'main' | 'adult' }
   | { type: 'check'; sourceId: string; page?: FetchedPage }
   | { type: 'preview'; url: string; selector?: string; userId?: string; page?: FetchedPage }
   | { type: 'verify'; userId: string; credentialId: string; url: string }
@@ -95,6 +123,8 @@ interface Candidate {
   title: string;
   publishedAt?: string;
   tags: string[];
+  /** Copertina dal feed, assoluta (vedi feed.ts). Solo per le fonti a feed. */
+  image?: string;
 }
 
 // Tempo massimo dedicato alla ricerca dei feed durante il preview del wizard
@@ -135,13 +165,18 @@ export function nextInterval(base: number, current: number, found: number, fresh
 
 // ── tick ──────────────────────────────────────────────────────────────────────
 
-async function tick(queue: Queue): Promise<number> {
+async function tick(queue: Queue, partition: 'main' | 'adult' = 'main'): Promise<number> {
   const now = new Date();
-  // Riepiloghi giornalieri arrivati all'ora scelta
-  await runDigests(now).catch((err) => console.warn(`[notify] riepiloghi: ${(err as Error).message}`));
+  // Riepiloghi giornalieri arrivati all'ora scelta: li manda solo il worker principale,
+  // così con due corsie attive non partono due volte
+  if (partition === 'main') {
+    await runDigests(now).catch((err) => console.warn(`[notify] riepiloghi: ${(err as Error).message}`));
+  }
   // Le fonti dell'estensione le scarica il browser dell'utente (vedi backend modules/extension)
+  // e quelle passate a lei per una verifica anti-bot che il server non supera (watch/handoff)
+  const skipped = await handedOff();
   const due = await prisma.watchSource.findMany({
-    where: { isActive: true, fetcher: 'SERVER', nextCheckAt: { lte: now } },
+    where: { isActive: true, fetcher: 'SERVER', nextCheckAt: { lte: now }, id: { notIn: skipped }, ...partitionWhere(partition) },
     select: { id: true, currentIntervalMinutes: true },
     orderBy: { nextCheckAt: 'asc' },
     take: TICK_BATCH,
@@ -165,13 +200,85 @@ async function tick(queue: Queue): Promise<number> {
   return due.length;
 }
 
+/**
+ * Sincronizza SUBITO tutta la sezione adulti (SimpCity + categoria 🔞 Adulti).
+ * Chiamata all'avvio del worker dedicato. Mette `nextCheckAt=now` su tutte le fonti
+ * attive della sezione: le SERVER vanno subito in coda sulla corsia dedicata; le
+ * EXTENSION (quasi tutta SimpCity) diventano scadute e le riprende il browser al
+ * prossimo poll dell'estensione (entro ~1 minuto, serve Chrome/Brave collegato).
+ * Non riattiva le fonti disattivate: le riattiva l'utente.
+ */
+export async function syncAdultNow(queue: Queue): Promise<{ server: number; extension: number }> {
+  const now = new Date();
+  const sources = await prisma.watchSource.findMany({
+    where: { isActive: true, category: config.ADULT_CATEGORY },
+    select: { id: true, fetcher: true },
+  });
+  if (sources.length === 0) return { server: 0, extension: 0 };
+
+  await prisma.watchSource.updateMany({ where: { id: { in: sources.map((s) => s.id) } }, data: { nextCheckAt: now } });
+
+  // Solo le SERVER le controlla il worker: le EXTENSION ora scadute le prende l'estensione
+  const server = sources.filter((s) => s.fetcher === 'SERVER');
+  const extension = sources.length - server.length;
+  if (server.length > 0) {
+    const slot = Math.floor(now.getTime() / 60_000);
+    await queue.addBulk(
+      server.map((s) => ({
+        name: 'check',
+        data: { type: 'check' as const, sourceId: s.id },
+        opts: { jobId: `check-${s.id}-${slot}`, removeOnComplete: true, removeOnFail: 100 },
+      })),
+    );
+  }
+  console.log(`[watch:adult] sync immediato sezione adulti: ${server.length} SERVER in coda, ${extension} EXTENSION riprese dal browser`);
+  return { server: server.length, extension };
+}
+
 // ── check ─────────────────────────────────────────────────────────────────────
+
+/**
+ * Controllo con il limite per dominio. Se il dominio è al completo il job finisce subito e la
+ * fonte torna al tick successivo: attese in coda o job rimandati bloccherebbero gli altri siti
+ * e si accumulerebbero a ogni tick. Le pagine dell'estensione non toccano il sito dal server.
+ */
+async function limitedCheck(job: Job<WatchJobData>, sourceId: string, provided?: FetchedPage): Promise<void> {
+  if (provided) return check(sourceId, provided);
+  const source = await prisma.watchSource.findUnique({ where: { id: sourceId }, select: { url: true } });
+  const host = source ? hostOf(source.url) : null;
+  if (!host) return check(sourceId);
+
+  const holder = job.id ?? sourceId;
+  if (!(await acquireDomainSlot(host, holder))) {
+    const retryAt = new Date(Date.now() + DOMAIN_BUSY_MIN_MS + Math.random() * DOMAIN_BUSY_SPREAD_MS);
+    await prisma.watchSource.update({ where: { id: sourceId }, data: { nextCheckAt: retryAt } });
+    return;
+  }
+  try {
+    await check(sourceId);
+  } finally {
+    await releaseDomainSlot(host, holder);
+  }
+}
+
+/**
+ * Recupero delle pagine precedenti di una discussione (vedi watch/catchup.ts).
+ * known: almeno uno di questi post è già salvato; remote: la pagina viene
+ * dall'estensione, la precedente si chiede a lei con ask.
+ */
+interface CatchUpOptions {
+  known: (keys: string[]) => Promise<boolean>;
+  pages: number;
+  remote: boolean;
+  ask: (url: string) => void;
+}
 
 /** Scarica la fonte e restituisce gli elementi candidati, prima del filtro. */
 async function collect(
   source: { mode: string; url: string; selector: string | null; feedUrl: string | null },
   auths: Awaited<ReturnType<typeof loadAuths>>,
   fetch: Fetcher,
+  catchUp?: CatchUpOptions,
 ): Promise<Candidate[]> {
   if (source.mode === 'FEED') {
     if (!source.feedUrl) throw new Error('Fonte feed senza URL del feed');
@@ -192,7 +299,20 @@ async function collect(
     if (page.status >= 400) throw new Error(httpErrorMessage(page.status, 'La discussione'));
     const thread = parseThread(page.html, page.url);
     if (!thread) throw new Error('Nessun post leggibile nella discussione: potrebbe servire il login o il thread è stato spostato');
-    return thread.posts.map((i) => ({ ...i, rawKey: i.url, key: itemKey(i.url), tags: [] }));
+    let posts = thread.posts;
+    // Nessun post della pagina più vecchia letta è già noto: ce ne sono altri nelle pagine prima
+    let oldest = { url: page.url, posts: thread.posts };
+    for (let i = 0; catchUp && i < catchUp.pages; i++) {
+      const prev = previousPageUrl(oldest.url);
+      if (!prev || oldest.posts.length === 0 || await catchUp.known(oldest.posts.map((p) => itemKey(p.url)))) break;
+      if (catchUp.remote) { catchUp.ask(prev); break; }
+      const more = await fetch(prev);
+      const older = more.status < 400 ? parseThread(more.html, more.url) : null;
+      if (!older) break;
+      posts = [...older.posts, ...posts];
+      oldest = { url: more.url, posts: older.posts };
+    }
+    return posts.map((i) => ({ ...i, rawKey: i.url, key: itemKey(i.url), tags: [] }));
   }
 
   if (!source.selector) throw new Error('Fonte senza area selezionata');
@@ -209,7 +329,10 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
   if (!source || !source.isActive) return;
 
   const started = Date.now();
-  const firstCheck = source.lastCheckedAt === null;
+  // Primo controllo riuscito (non solo il primo tentativo): una fonte nuova che all'inizio
+  // dà errore parte comunque da ciò che trova, invece di segnarlo tutto come novità
+  const firstCheck = source.lastCheckedAt === null
+    || !(await prisma.watchCheck.findFirst({ where: { sourceId, ok: true }, select: { id: true } }));
   const auths = await loadAuths(source.userId);
 
   // Accesso già scaduto: inutile interrogare il sito, si segnala finché l'utente non aggiorna il cookie
@@ -229,8 +352,20 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
       return page;
     };
 
+  // Pagina portata dall'estensione: se era una pagina persa chiesta da noi, la catena continua da lì
+  const pending = provided ? await takeCatchUp(sourceId) : null;
+  let askPage: string | null = null;
+  const catchUp: CatchUpOptions | undefined = source.mode === 'THREAD' && !firstCheck
+    ? {
+      known: async (keys) => (await prisma.watchItem.count({ where: { sourceId, key: { in: keys } } })) > 0,
+      pages: pending ? pending.left : MAX_CATCHUP_PAGES,
+      remote: !!provided,
+      ask: (url) => { askPage = url; },
+    }
+    : undefined;
+
   try {
-    const found = await collect(source, auths, fetcher);
+    const found = await collect(source, auths, fetcher, catchUp);
 
     const terms = parseFilter(source.filter);
     const matching = found
@@ -252,12 +387,14 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
         data: fresh.map(({ item, result }) => ({
           sourceId,
           userId: source.userId,
-          key: item.key,
-          url: item.url,
-          title: item.title,
+          key: wellFormed(item.key),
+          url: wellFormed(item.url),
+          title: wellFormed(item.title),
           publishedAt: item.publishedAt ? new Date(item.publishedAt) : null,
-          matchedTerms: result.matchedTerms,
+          matchedTerms: result.matchedTerms.map((t) => wellFormed(t)),
           isRead: baseline,
+          // Copertina già nel feed: niente download a richiesta dopo (imageCheckedAt = ora)
+          ...(item.image ? { image: wellFormed(item.image), imageCheckedAt: now } : {}),
         })),
         skipDuplicates: true,
       }),
@@ -279,16 +416,45 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
       }),
     ]);
     if (!baseline) await notifyNew(source, fresh.map(({ item }) => ({ title: item.title, url: item.url })));
+    if (askPage) {
+      // L'estensione apre la pagina precedente al prossimo giro (entro un minuto)
+      await requestCatchUp(sourceId, askPage, (pending ? pending.left : MAX_CATCHUP_PAGES) - 1);
+      await prisma.watchSource.update({ where: { id: sourceId }, data: { nextCheckAt: new Date() } });
+      console.log(`[watch] ${source.url}: post persi tra due controlli, chiedo all'estensione ${askPage}`);
+    }
     const moved = hops.find((h) => isDomainMove(h.from, h.to));
     if (moved) {
       await recordMove(source.userId, hostOf(moved.from)!, hostOf(moved.to)!, 'REDIRECT', `${moved.from} → ${moved.to}`)
         .catch((e) => console.warn(`[watch] trasloco: ${(e as Error).message}`));
     }
   } catch (err) {
-    const message = (err as Error).message.slice(0, 500);
+    const message = shortError(err);
     // La scadenza del cookie non è un guasto del sito: non conta per la sospensione automatica
     if (err instanceof AuthExpiredError) {
       await markAuthError(source.id, message, started);
+      return;
+    }
+    // Verifica anti-bot irrisolta dal server: controlla il browser dell'utente, anche se ora è chiuso
+    const browser = !provided && (err as Error).name === 'ChallengeError' ? await handOff(source).catch(() => null) : null;
+    if (browser) {
+      console.log(`[watch] ${source.url}: verifica anti-bot irrisolta, controllo passato all'estensione (${browser})`);
+      await prisma.watchSource.update({
+        where: { id: sourceId },
+        data: browser === 'online'
+          // Già controllata con successo dall'estensione: lo stato resta quello
+          ? source.status !== 'OK' ? {
+              status: 'PENDING',
+              lastError: 'Il server non supera la verifica anti-bot del sito: per qualche ora la controlla l\'estensione del tuo browser',
+              nextCheckAt: new Date(),
+            } : { nextCheckAt: new Date() }
+          // Browser chiuso: non conta per la sospensione, la fonte aspetta che torni
+          : {
+              status: 'ERROR',
+              lastError: 'Il server non supera la verifica anti-bot del sito e l\'estensione non è collegata: apri Chrome o Brave sul computer e la controllerà lei',
+              lastCheckedAt: new Date(),
+              nextCheckAt: new Date(),
+            },
+      });
       return;
     }
     const failCount = source.failCount + 1;
@@ -314,6 +480,19 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
         .catch((e) => console.warn(`[watch] ricerca nuovo dominio di ${host}: ${(e as Error).message}`));
     }
   }
+}
+
+/**
+ * Messaggio d'errore entro 500 caratteri. Prisma elenca prima tutti i dati inviati e solo
+ * in fondo la causa: di quei messaggi si tiene l'ultima riga, che è quella utile.
+ */
+export function shortError(err: unknown): string {
+  const raw = String((err as Error)?.message ?? err).trim();
+  if (/^Invalid `prisma\./.test(raw)) {
+    const cause = raw.split('\n').map((l) => l.trim()).filter(Boolean).pop() ?? raw;
+    return `Errore del database: ${cause}`.slice(0, 500);
+  }
+  return raw.slice(0, 500);
 }
 
 /** Il nome del dominio non esiste (NXDOMAIN). */
@@ -562,9 +741,9 @@ export function createWatchProcessor(queue: Queue) {
   return async function watchProcessor(job: Job<WatchJobData>): Promise<unknown> {
     switch (job.data.type) {
       case 'tick':
-        return tick(queue);
+        return tick(queue, job.data.partition ?? 'main');
       case 'check':
-        return check(job.data.sourceId, job.data.page);
+        return limitedCheck(job, job.data.sourceId, job.data.page);
       case 'preview':
         return preview(job.data.url, job.data.selector, job.data.userId, job.data.page);
       case 'verify':

@@ -36,6 +36,9 @@ Piattaforma web per salvare e organizzare segnalibri del browser con tagging aut
 - **Soft delete** — i record rimangono nel DB con `deletedAt`
 - **Arricchimento asincrono**: titolo, favicon, immagine OpenGraph, HTTP status
 - **Drag & drop** tra cartelle direttamente nell'interfaccia
+- **Ricerca server-side** (`GET /bookmarks/search`): stessa sintassi del client ("parole #tag"), senza accenti via `unaccent`; rilevanza ed evidenziazione restano al client
+- **Paginazione a cursore** (`?cursor=start` poi `meta.nextCursor`): il caricamento completo non ha tetto e non salta gli inserimenti fatti durante lo scaricamento
+- **Tema chiaro/scuro/sistema** — selettore nel menu utente, applicato prima del primo paint
 
 ### Organizzazione
 - **Cartelle**: crea, rinomina (doppio click), elimina con tutti i bookmark
@@ -64,6 +67,8 @@ Piattaforma web per salvare e organizzare segnalibri del browser con tagging aut
 ### Auth
 - Register, login, refresh token con rotation, logout
 - JWT: access token 15 min + refresh token 7 giorni (SHA-256 in DB)
+- **Rate limiting** su login/register/cambio password (20 tentativi / 15 min per IP) e refresh (300 / 15 min)
+- **Pagina Account** (`/account`): cambio password (disconnette le altre sessioni) ed elenco delle sessioni attive con revoca singola o "disconnetti le altre"
 
 ## Setup locale
 
@@ -132,12 +137,17 @@ curl -X POST http://localhost:3001/api/v1/auth/register \
 | POST | `/api/v1/auth/login` | `{ email, password }` |
 | POST | `/api/v1/auth/refresh` | `{ refreshToken }` |
 | POST | `/api/v1/auth/logout` | `{ refreshToken }` |
+| POST | `/api/v1/auth/change-password` 🔒 | `{ currentPassword, newPassword, keepSessionToken? }` |
+| GET | `/api/v1/auth/sessions` 🔒 | header `X-Refresh-Token` per riconoscere quella corrente |
+| DELETE | `/api/v1/auth/sessions/:id` 🔒 | revoca una sessione |
+| DELETE | `/api/v1/auth/sessions` 🔒 | revoca tutte le altre sessioni |
 
 ### Risorse (richiedono `Authorization: Bearer <token>`)
 
 | Metodo | Endpoint | Descrizione |
 |--------|----------|-------------|
-| GET | `/api/v1/bookmarks` | Lista bookmark (max 2000, filtrabile) |
+| GET | `/api/v1/bookmarks` | Lista bookmark (offset, o a cursore con `?cursor=start`) |
+| GET | `/api/v1/bookmarks/search` | Ricerca server-side: `?q=parole+%23tag&limit=` (max 500) |
 | POST | `/api/v1/bookmarks` | Crea bookmark |
 | PATCH | `/api/v1/bookmarks/:id` | Aggiorna bookmark (titolo, folderId, tag) |
 | DELETE | `/api/v1/bookmarks/:id` | Soft delete |

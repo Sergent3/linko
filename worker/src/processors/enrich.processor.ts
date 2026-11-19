@@ -23,7 +23,7 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import TurndownService from 'turndown';
 import { SocksProxyAgent } from 'socks-proxy-agent';
-import { isBlockedStatus, proxyAgent, proxyAvailable } from '../watch/proxy';
+import { isBlockedStatus, isProxyFailure, markProxyDown, proxyAgent, proxyAvailable } from '../watch/proxy';
 import { prisma } from '../lib/prisma';
 import { config } from '../config';
 
@@ -40,7 +40,7 @@ const TOR_TIMEOUT_MS = 45_000;
 // Header che simulano un browser reale per evitare blocchi semplici
 const SCRAPING_HEADERS = {
   'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
   'Accept-Language': 'en-US,en;q=0.5',
   'Accept-Encoding': 'gzip, deflate, br',
@@ -137,7 +137,9 @@ export async function enrichProcessor(job: Job<EnrichJobData>): Promise<void> {
         httpsAgent: proxyAgent(),
         proxy: false,
       }).catch(() => null);
-      if (retry && !isBlockedStatus(retry.status)) response = retry;
+      // 407: il proxy rifiuta le credenziali, non è lo stato del sito
+      if (retry && isProxyFailure(retry.status)) markProxyDown(`HTTP ${retry.status}`);
+      else if (retry && !isBlockedStatus(retry.status)) response = retry;
     }
 
     // Per redirect o errori HTTP: salva lo status e chiudi senza errore

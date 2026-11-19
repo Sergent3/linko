@@ -13,8 +13,6 @@ export interface UpdatesLayout {
   sidebarHeight: number | null;
   /** Su telefono: altezza delle Fonti nello schermo diviso con gli aggiornamenti (px); null = 40% */
   mobileSourcesHeight: number | null;
-  /** La colonna resta ferma mentre si scorre la pagina */
-  sidebarSticky: boolean;
   /** Nomi delle fonti su più righe invece che troncati */
   wrapSourceNames: boolean;
   /** La pagina occupa tutta la larghezza dello schermo */
@@ -43,7 +41,6 @@ const DEFAULTS: UpdatesLayout = {
   sidebarOpen: true,
   sidebarHeight: null,
   mobileSourcesHeight: null,
-  sidebarSticky: false,
   wrapSourceNames: false,
   fullWidth: false,
   wrapTitles: false,

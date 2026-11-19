@@ -61,3 +61,12 @@ export function parseThread(html: string, pageUrl: string): ThreadPage | null {
   const title = clean($('h1.p-title-value').first().text()) || clean($('title').first().text());
   return { title, posts };
 }
+
+/** Pagina precedente della discussione (page-N → page-N-1), o null se è già la prima. */
+export function previousPageUrl(url: string): string | null {
+  const base = threadBase(url);
+  if (!base) return null;
+  const n = Number(url.slice(base.length).match(/^\/page-(\d+)/)?.[1] ?? 1);
+  if (n > 2) return `${base}/page-${n - 1}`;
+  return n === 2 ? `${base}/` : null;
+}

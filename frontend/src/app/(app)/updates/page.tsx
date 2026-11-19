@@ -6,23 +6,158 @@ import {
   Plus, ExternalLink, BookmarkPlus, EyeOff, Check, CheckCheck, RefreshCw, Pause, Play, Trash2, AlertTriangle, Circle, Rss, LayoutList, KeyRound, MessagesSquare, Pencil,
   ChevronRight, ChevronDown, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, Search, Keyboard, X,
   ArrowUpDown, Folder, FolderPlus, Eye, GripVertical, Bell, Newspaper, Puzzle, ArrowRightLeft,
-  MonitorSmartphone,
+  MonitorSmartphone, FilterX, Youtube, Globe,
 } from 'lucide-react';
 import AddSourceWizard from '@/components/updates/AddSourceWizard';
 import Modal from '@/components/ui/Modal';
+import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
 import ItemPreview from '@/components/updates/ItemPreview';
 import NotificationsModal from '@/components/updates/NotificationsModal';
+import SearchChips, { ItemTags } from '@/components/updates/SearchChips';
+import { ITEM_TAGGED_EVENT, ITEM_UNTAGGED_EVENT, OPEN_CHIP_EVENT, hasTextSelection, type ItemTaggedDetail, type ItemUntaggedDetail } from '@/components/updates/SelectionTagger';
 import { CREDENTIALS_CHANGED_EVENT, WATCH_UNREAD_EVENT } from '@/components/layout/AppHeader';
 import { useUI } from '@/components/ui/UIProvider';
-import { watchApi } from '@/lib/api';
+import { bookmarks as bookmarksApi, folders as foldersApi, watchApi } from '@/lib/api';
 import { useViewerAvailable, viewerItemHref, viewerSourceHref } from '@/lib/viewer';
 import { groupItems, type ItemGroup } from '@/lib/group-items';
+import { translateTexts, withEnglish } from '@/lib/translate';
 import {
   clampHeight, clampWidth, LIST_MAX_HEIGHT, LIST_MIN_HEIGHT, SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN, useUpdatesLayout, type SourceSort,
 } from '@/lib/updates-layout';
-import type { DomainMove, SiteCredential, WatchItem, WatchSource } from '@/types/api';
+import type { SourceType, DomainMove, Folder as BookmarkFolder, ItemTag, SiteCredential, WatchItem, WatchSource } from '@/types/api';
 
 const PAGE_SIZE = 50;
+// Righe per pagina dentro un giorno (es. "Oggi"): oltre, il giorno ha le sue pagine
+const DAY_PAGE_SIZE = 20;
+
+/* ── Posizione nella lista ──────────────────────────────────────────────────
+ * Uscendo dalla pagina (viewer, altra pagina di Linko, sito aperto nella stessa
+ * scheda, indietro del telefono) e tornando, la lista riparte dallo stesso punto.
+ * Si ricordano le righe visibili dalla prima in alto (se quella non c'è più, ad
+ * esempio letta in "Non letti", si usa la successiva) e la sua distanza dal bordo.
+ */
+/* Titoli tradotti in italiano in questa sessione (titolo originale → traduzione; null = già
+ * in italiano, non traducibile o richiesta in corso). Quelli già salvati arrivano in titleIt. */
+const titleTranslations = new Map<string, string | null>();
+
+const POS_KEY = 'linko:updates:pos';
+const POS_MAX_AGE_MS = 60 * 60_000;
+const POS_IDS = 40;
+// Pagine caricabili al massimo per ritrovare la riga
+const POS_MAX_PAGES = 20;
+interface SavedPos { href: string; ids: string[]; offset: number; pages: number; cursorId: string | null; t: number }
+interface Restore { ids: string[]; at: string | null; offset: number; pages: number; cursorId: string | null }
+
+function readPos(): SavedPos | null {
+  try {
+    const p = JSON.parse(sessionStorage.getItem(POS_KEY) ?? 'null') as SavedPos | null;
+    return p && Date.now() - p.t < POS_MAX_AGE_MS ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Colonna degli aggiornamenti quando scorre da sola (telefono, schermo diviso con le Fonti). */
+function scrollingPane(): HTMLElement | null {
+  const pane = document.querySelector<HTMLElement>('.timeline-pane');
+  return pane && getComputedStyle(pane).overflowY === 'auto' ? pane : null;
+}
+
+/** Porta in vista una riga; su telefono scorre solo la colonna, non tutta la pagina. */
+function revealRow(id: string, block: 'nearest' | 'center') {
+  const row = document.querySelector<HTMLElement>(`[data-row="${CSS.escape(id)}"]`);
+  if (!row) return;
+  const pane = scrollingPane();
+  if (!pane) { row.scrollIntoView({ block }); return; }
+  const r = row.getBoundingClientRect();
+  const p = pane.getBoundingClientRect();
+  if (block === 'center') pane.scrollTop += r.top - p.top - (p.height - r.height) / 2;
+  else if (r.top < p.top) pane.scrollTop += r.top - p.top;
+  else if (r.bottom > p.bottom) pane.scrollTop += r.bottom - p.bottom;
+}
+
+const isYouTubeUrl = (url: string) => {
+  try { return /(^|\.)(youtube\.com|youtu\.be)$/.test(new URL(url).hostname); } catch { return false; }
+};
+
+/** Icona davanti al titolo per riconoscere a colpo d'occhio video di YouTube e post dei forum. */
+function KindIcon({ item }: { item: WatchItem }) {
+  if (isYouTubeUrl(item.url)) {
+    return (
+      <span className="inline-flex mr-1.5 -mt-0.5 align-middle" title="Video YouTube">
+        <Youtube size={14} style={{ color: '#ff0033' }} aria-hidden="true" />
+        <span className="sr-only">Video YouTube: </span>
+      </span>
+    );
+  }
+  if (item.source.kind === 'FORUM') {
+    return (
+      <span className="inline-flex mr-1.5 -mt-0.5 align-middle" title="Forum">
+        <MessagesSquare size={13} style={{ color: 'var(--accent)' }} aria-hidden="true" />
+        <span className="sr-only">Forum: </span>
+      </span>
+    );
+  }
+  return null;
+}
+
+const isYouTubeSource = (s: Pick<WatchSource, 'url' | 'feedUrl'>) => isYouTubeUrl(s.url) || (!!s.feedUrl && isYouTubeUrl(s.feedUrl));
+
+/** Simbolo nel menu a tendina delle fonti (le option non possono contenere icone). */
+const sourceKindMark = (s: WatchSource) => (isYouTubeSource(s) ? '▶ ' : s.kind === 'FORUM' ? '💬 ' : '');
+
+/** Icona accanto al nome della fonte: canale YouTube o forum. */
+function SourceKindIcon({ source, size = 12 }: { source: WatchSource; size?: number }) {
+  if (isYouTubeSource(source)) {
+    return (
+      <span className="inline-flex shrink-0" title="Canale YouTube">
+        <Youtube size={size + 2} style={{ color: '#ff0033' }} aria-hidden="true" />
+        <span className="sr-only">Canale YouTube</span>
+      </span>
+    );
+  }
+  if (source.kind === 'FORUM') {
+    return (
+      <span className="inline-flex shrink-0" title="Forum">
+        <MessagesSquare size={size + 1} style={{ color: 'var(--accent)' }} aria-hidden="true" />
+        <span className="sr-only">Forum</span>
+      </span>
+    );
+  }
+  return null;
+}
+
+/** Il riquadro degli aggiornamenti, se è lui a scorrere (telefono con le Fonti aperte); altrimenti la finestra. */
+function listScroller(): HTMLElement | null {
+  const pane = document.querySelector<HTMLElement>('.timeline-pane');
+  return pane && getComputedStyle(pane).overflowY === 'auto' && pane.scrollHeight > pane.clientHeight ? pane : null;
+}
+
+/** Bordo superiore dell'area visibile della lista (sotto header, barra dei filtri e ricerca, sempre in vista). */
+function listTop(pane: HTMLElement | null): number {
+  const css = getComputedStyle(document.documentElement);
+  const top = pane
+    ? pane.getBoundingClientRect().top
+    : (parseFloat(css.getPropertyValue('--header-h')) || 0) + (parseFloat(css.getPropertyValue('--bar-h')) || 0);
+  const search = document.querySelector<HTMLElement>('.timeline-pane > .item-search');
+  return Math.max(top, search ? search.getBoundingClientRect().bottom : 0);
+}
+
+/** Indirizzo della pagina con questi filtri; at = riga da ritrovare al ritorno. */
+function updatesHref(f: { source: string | null; site: string | null; category: string | null; scope?: string | null; unread: boolean; q: string; tag?: ItemTag | null }, at?: string): string {
+  const params = new URLSearchParams();
+  if (f.source) params.set('source', f.source);
+  else if (f.site) params.set('site', f.site);
+  else if (f.category) params.set('category', f.category);
+  // Fonte o sito scelti dentro una cartella: la colonna Fonti resta filtrata su quella
+  if ((f.source || f.site) && f.scope) params.set('in', f.scope);
+  if (f.unread) params.set('view', 'unread');
+  if (f.tag) { params.set('tag', f.tag.id); params.set('tagName', f.tag.name); }
+  else if (f.q) params.set('q', f.q);
+  if (at) params.set('at', at);
+  const qs = params.toString();
+  return qs ? `/updates?${qs}` : '/updates';
+}
 
 const fmtDay = new Intl.DateTimeFormat('it-IT', { weekday: 'long', day: 'numeric', month: 'long' });
 const fmtTime = new Intl.DateTimeFormat('it-IT', { hour: '2-digit', minute: '2-digit' });
@@ -79,14 +214,19 @@ function fold(s: string): string {
 
 const SHORTCUTS: { keys: string[]; label: string }[] = [
   { keys: ['j', 'k'], label: 'Aggiornamento successivo / precedente' },
-  { keys: ['o', 'Invio'], label: 'Apri sul sito (e segna come letto)' },
+  { keys: ['Invio'], label: 'Anteprima' },
+  { keys: ['o'], label: 'Apri il link sul sito (e segna come letto)' },
   { keys: ['p'], label: 'Anteprima senza lasciare Linko' },
+  { keys: ['v'], label: 'Apri nel viewer remoto' },
+  { keys: ['t'], label: 'Traduci l\'anteprima / torna all\'originale' },
+  { keys: ['r'], label: 'Riassunto a punti dell\'anteprima (AI)' },
   { keys: ['m'], label: 'Segna come letto / non letto' },
   { keys: ['s'], label: 'Salva tra i segnalibri' },
   { keys: ['h'], label: 'Nascondi' },
   { keys: ['x'], label: 'Apri o chiudi un gruppo accorpato' },
   { keys: ['u'], label: 'Passa tra Tutti e Non letti' },
   { keys: ['/'], label: 'Cerca tra le fonti' },
+  { keys: ['f'], label: 'Cerca in tutti gli aggiornamenti' },
   { keys: ['Alt+↑', 'Alt+↓'], label: 'Sposta la fonte selezionata (ordine personalizzato)' },
   { keys: ['Esc'], label: 'Esci dalla ricerca o dalla selezione' },
   { keys: ['?'], label: 'Mostra questi tasti' },
@@ -104,6 +244,18 @@ const NO_CATEGORY = '-';
 function byPosition(a: WatchSource, b: WatchSource): number {
   return a.position - b.position || a.createdAt.localeCompare(b.createdAt);
 }
+
+/** Tipo spento ovunque o nella categoria della fonte. */
+function isTypeOff(off: Set<string>, type: SourceType, category: string | null): boolean {
+  return off.has(type) || (category !== null && off.has(`${type}|${category}`));
+}
+
+// Interruttori per tipo di fonte nella barra dei filtri
+const KIND_TOGGLES: { kind: SourceType; label: string; Icon: typeof Globe }[] = [
+  { kind: 'SITE', label: 'Siti', Icon: Globe },
+  { kind: 'FORUM', label: 'Forum', Icon: MessagesSquare },
+  { kind: 'YOUTUBE', label: 'YouTube', Icon: Youtube },
+];
 
 interface SiteGroup { site: string; sources: WatchSource[]; unread: number }
 interface Section { category: string | null; groups: SiteGroup[]; unread: number; count: number }
@@ -177,11 +329,26 @@ export default function UpdatesPage() {
   const [items, setItems] = useState<WatchItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
+  // Pagina scelta in ogni giorno con molte righe (giorno → indice da 0)
+  const [dayPages, setDayPages] = useState<Record<string, number>>({});
+  // Telefono: niente pagine per giorno, una sola lista che si carica da sola scorrendo
+  const [continuous, setContinuous] = useState(false);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767.98px)');
+    const sync = () => setContinuous(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
   const [activeSource, setActiveSource] = useState<string | null>(null);
   // In alternativa a una fonte: tutte le fonti dello stesso sito
   const [activeSite, setActiveSite] = useState<string | null>(null);
   // In alternativa: tutte le fonti di una categoria ("-" = senza categoria)
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
+  // Categoria (cartella) scelta come filtro: la colonna Fonti mostra solo le sue fonti,
+  // anche quando poi si sceglie una di quelle fonti o uno dei suoi siti
+  const [scopeCategory, setScopeCategory] = useState<string | null>(null);
   const [onlyUnread, setOnlyUnread] = useState(false);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -196,14 +363,27 @@ export default function UpdatesPage() {
   const sourceListRef = useRef<HTMLUListElement>(null);
   const sourceSearchRef = useRef<HTMLInputElement>(null);
   const [sourceQuery, setSourceQuery] = useState('');
+  // Ricerca negli aggiornamenti (della selezione attiva): itemQuery è il testo digitato, searchQ quello inviato (con ritardo)
+  const itemSearchRef = useRef<HTMLInputElement>(null);
+  const [itemQuery, setItemQuery] = useState('');
+  const [searchQ, setSearchQ] = useState('');
+  // Chip di ricerca aperta (tag): al posto della frase cerca la parola del tag + gli articoli taggati
+  const [activeTag, setActiveTag] = useState<ItemTag | null>(null);
+  // Nessun risultato con tutte le parole: si mostrano quelli con la maggior parte
+  const [searchPartial, setSearchPartial] = useState(false);
+  const [searchConcepts, setSearchConcepts] = useState<string[][]>([]);
   // Riga selezionata con la tastiera (id elemento, o giorno|chiave per un gruppo)
   const [cursorId, setCursorId] = useState<string | null>(null);
-  // Riga da ritrovare al ritorno dal viewer (?at=…): si cerca dopo il caricamento della lista
-  const returnRowRef = useRef<string | null>(null);
+  // Posizione da ritrovare al ritorno (riga ?at=… del viewer o posizione salvata): si cerca dopo il caricamento
+  const restoreRef = useRef<Restore | null>(null);
+  // Correzione della posizione in corso: lo scorrimento non va salvato
+  const restoringRef = useRef(false);
   // Scelta una fonte (o sito, categoria): la selezione va sul primo elemento appena la lista arriva
   const focusFirstRef = useRef(false);
   const [focusFirst, setFocusFirst] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  // Cambio di cartella subito dopo il salvataggio (dal pulsante "Cambia" dell'avviso)
+  const [moveSaved, setMoveSaved] = useState<{ bookmarkId: string; folderId: string; folders: BookmarkFolder[] } | null>(null);
   const [showNotifications, setShowNotifications] = useState(false);
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const sortMenuRef = useRef<HTMLDivElement>(null);
@@ -212,12 +392,27 @@ export default function UpdatesPage() {
   // Trascinamento delle fonti: id trascinati e destinazione evidenziata
   const dragIds = useRef<string[] | null>(null);
   const splitRef = useRef<HTMLDivElement>(null);
+  // Barra dei filtri sempre in vista: la sua altezza (cambia andando a capo) serve a ciò che sta sotto
+  const barRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const bar = barRef.current;
+    if (!bar) return;
+    const root = document.documentElement;
+    const ro = new ResizeObserver(() => root.style.setProperty('--bar-h', `${bar.offsetHeight}px`));
+    ro.observe(bar);
+    return () => { ro.disconnect(); root.style.removeProperty('--bar-h'); };
+  }, []);
   const sourcesPaneRef = useRef<HTMLDivElement>(null);
   // Schermo diviso su telefono: agli aggiornamenti restano almeno 140 px
   const splitMax = () => Math.max(SPLIT_MIN, (splitRef.current?.clientHeight ?? 600) - 140);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   // Anteprima: id dell'elemento aperto (l'oggetto si rilegge dagli elementi caricati)
   const [previewId, setPreviewId] = useState<string | null>(null);
+  // Categorie i cui aggiornamenti non compaiono in "Tutte le fonti"
+  const [hiddenCats, setHiddenCats] = useState<Set<string>>(new Set());
+  // Tipi di fonte spenti (siti, forum, YouTube), ovunque ("FORUM") o in una categoria ("FORUM|Militare"):
+  // spariscono dalla lista e dagli aggiornamenti
+  const [offKinds, setOffKinds] = useState<Set<string>>(new Set());
   const previewStash = useRef<WatchItem | null>(null);
   // Gruppi aperti, per giorno + chiave del gruppo
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -238,8 +433,32 @@ export default function UpdatesPage() {
     setActiveSource(params.get('source'));
     setActiveSite(params.get('source') ? null : params.get('site'));
     setActiveCategory(params.get('source') || params.get('site') ? null : params.get('category'));
+    const scope = params.get('source') || params.get('site') ? params.get('in') : params.get('category');
+    setScopeCategory(scope);
     setOnlyUnread(params.get('view') === 'unread');
-    returnRowRef.current = params.get('at');
+    setItemQuery(params.get('q') ?? '');
+    setSearchQ(params.get('q')?.trim() ?? '');
+    const tagId = params.get('tag');
+    const initTag = tagId ? { id: tagId, name: params.get('tagName') ?? '' } : null;
+    setActiveTag(initTag);
+    const at = params.get('at');
+    const source = params.get('source');
+    const site = source ? null : params.get('site');
+    const href = updatesHref({
+      source, site, category: source || site ? null : params.get('category'), scope,
+      unread: params.get('view') === 'unread', q: params.get('q')?.trim() ?? '', tag: initTag,
+    });
+    const saved = readPos();
+    const pos = saved && saved.href === href ? saved : null;
+    if (at || pos) {
+      restoreRef.current = {
+        ids: [...(at ? [at] : []), ...(pos?.ids ?? [])],
+        at,
+        offset: pos?.offset ?? 0,
+        pages: pos?.pages ?? 1,
+        cursorId: at ?? pos?.cursorId ?? null,
+      };
+    }
     const addUrl = params.get('add_url');
     if (addUrl) {
       setWizardUrl(addUrl);
@@ -251,65 +470,168 @@ export default function UpdatesPage() {
   }, []);
 
   /** Indirizzo di questa pagina con i filtri attuali; at = riga da ritrovare al ritorno. */
-  const pageHref = useCallback((at?: string) => {
+  // Rivista sulla stessa sezione della lista: la categoria aperta, o quella della fonte o del sito
+  // aperti (se tutte le sue fonti stanno nella stessa); con la ricerca in corso
+  const magazineCategory = useMemo(() => {
+    if (activeCategory) return activeCategory;
+    if (scopeCategory) return scopeCategory;
+    const list = sources ?? [];
+    const open = activeSource ? list.filter((x) => x.id === activeSource) : activeSite ? list.filter((x) => siteOf(x.url) === activeSite) : [];
+    const cats = new Set(open.map((x) => x.category ?? NO_CATEGORY));
+    return cats.size === 1 ? [...cats][0] : null;
+  }, [activeCategory, scopeCategory, activeSource, activeSite, sources]);
+  const magazineHref = useMemo(() => {
     const params = new URLSearchParams();
-    if (activeSource) params.set('source', activeSource);
-    else if (activeSite) params.set('site', activeSite);
-    else if (activeCategory) params.set('category', activeCategory);
-    if (onlyUnread) params.set('view', 'unread');
-    if (at) params.set('at', at);
+    if (magazineCategory) params.set('cat', magazineCategory);
+    if (activeTag) { params.set('tag', activeTag.id); params.set('tagName', activeTag.name); }
+    else if (searchQ) params.set('q', searchQ);
     const qs = params.toString();
-    return qs ? `/updates?${qs}` : '/updates';
-  }, [activeSource, activeSite, activeCategory, onlyUnread]);
+    return qs ? `/updates/magazine?${qs}` : '/updates/magazine';
+  }, [magazineCategory, searchQ, activeTag]);
+
+  const pageHref = useCallback((at?: string) => updatesHref(
+    { source: activeSource, site: activeSite, category: activeCategory, scope: scopeCategory, unread: onlyUnread, q: searchQ, tag: activeTag }, at,
+  ), [activeSource, activeSite, activeCategory, scopeCategory, onlyUnread, searchQ, activeTag]);
 
   useEffect(() => {
     if (ready) window.history.replaceState({}, '', pageHref());
   }, [ready, pageHref]);
 
   const loadSources = useCallback(async () => {
-    try { setSources(await watchApi.sources()); } catch { /* il contatore resta quello precedente */ }
+    // In parallelo all'elenco delle fonti, che è lento
+    watchApi.hiddenKinds().then((r) => setOffKinds(new Set(r.kinds))).catch(() => {});
+    try {
+      const list = await watchApi.sources();
+      setSources(list);
+      setHiddenCats(new Set(list.flatMap((s) => (s.hiddenFromAll && s.category ? [s.category] : []))));
+    } catch { /* il contatore resta quello precedente */ }
     try { setCredentials(await watchApi.credentials()); } catch { /* avviso accessi non disponibile */ }
     try { setDomainMoves(await watchApi.domainMoves()); } catch { /* avviso cambi di dominio non disponibile */ }
   }, []);
 
+  // Filtri della lista: gli stessi per il caricamento e per l'aggiornamento automatico
+  const itemsQuery = useCallback((p: number) => ({
+    page: p,
+    limit: PAGE_SIZE,
+    // La ricerca vale nella fonte, nel sito o nella categoria selezionata (senza selezione: in tutte)
+    q: activeTag ? undefined : searchQ || undefined,
+    tagId: activeTag?.id,
+    ...(activeSource ? { sourceId: activeSource } : activeSite ? { domain: activeSite } : activeCategory ? { category: activeCategory } : {}),
+    unread: onlyUnread ? true : undefined,
+  }), [activeSource, activeSite, activeCategory, onlyUnread, searchQ, activeTag]);
+
+  // Ultimo caricamento partito: le risposte di quelli precedenti (filtri di prima) si scartano
+  const loadSeq = useRef(0);
   const loadItems = useCallback(async (p = 1) => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const res = await watchApi.items({
-        page: p,
-        limit: PAGE_SIZE,
-        ...(activeSource ? { sourceId: activeSource } : activeSite ? { domain: activeSite } : activeCategory ? { category: activeCategory } : {}),
-        unread: onlyUnread ? true : undefined,
+      const res = await watchApi.items(await withEnglish(itemsQuery(p)));
+      if (seq !== loadSeq.current) return;
+      setItems((prev) => {
+        if (p === 1) return res.data;
+        // Con elementi arrivati nel frattempo (aggiornamento automatico) le pagine del server
+        // scorrono: quelli già in lista non si ripetono
+        const have = new Set(prev.map((i) => i.id));
+        return [...prev, ...res.data.filter((i) => !have.has(i.id))];
       });
-      setItems((prev) => (p === 1 ? res.data : [...prev, ...res.data]));
+      if (p === 1) setDayPages({});
       if (p === 1 && focusFirstRef.current) { focusFirstRef.current = false; setFocusFirst(true); }
       setTotal(res.meta.total);
+      setSearchPartial(!!res.meta.search && !res.meta.search.complete);
+      setSearchConcepts(res.meta.search?.concepts ?? []);
       setPage(p);
     } catch {
-      ui.toast('Impossibile caricare gli aggiornamenti. Riprova tra poco.', { kind: 'error' });
+      if (seq === loadSeq.current) ui.toast('Impossibile caricare gli aggiornamenti. Riprova tra poco.', { kind: 'error' });
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [activeSource, activeSite, activeCategory, onlyUnread, ui]);
+  }, [itemsQuery, ui]);
+
+  // La ricerca parte quando si smette di scrivere
+  useEffect(() => {
+    const q = itemQuery.trim();
+    if (q === searchQ) return;
+    const t = setTimeout(() => { setSearchQ(q); setCursorId(null); if (q) setActiveTag(null); }, 500);
+    return () => clearTimeout(t);
+  }, [itemQuery, searchQ]);
 
   useEffect(() => { loadSources(); }, [loadSources]);
+
+  /** Apre (o chiude) la ricerca di una chip: sostituisce la frase cercata. */
+  const openChip = useCallback((tag: ItemTag | null) => {
+    setActiveTag(tag);
+    setItemQuery('');
+    setSearchQ('');
+    setCursorId(null);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  // Tag appena messo da una selezione: compare sull'articolo; "Cerca" nel toast apre la chip
+  useEffect(() => {
+    const tagged = (e: Event) => {
+      const { itemId, tag } = (e as CustomEvent<ItemTaggedDetail>).detail;
+      setItems((prev) => prev.map((i) => (i.id === itemId && !(i.tags ?? []).some((t) => t.id === tag.id) ? { ...i, tags: [...(i.tags ?? []), tag] } : i)));
+    };
+    const open = (e: Event) => openChip((e as CustomEvent<ItemTag>).detail);
+    const untagged = (e: Event) => {
+      const { itemId, tagId } = (e as CustomEvent<ItemUntaggedDetail>).detail;
+      setItems((prev) => prev.map((i) => (i.id === itemId ? { ...i, tags: (i.tags ?? []).filter((t) => t.id !== tagId) } : i)));
+    };
+    window.addEventListener(ITEM_TAGGED_EVENT, tagged);
+    window.addEventListener(ITEM_UNTAGGED_EVENT, untagged);
+    window.addEventListener(OPEN_CHIP_EVENT, open);
+    return () => {
+      window.removeEventListener(ITEM_TAGGED_EVENT, tagged);
+      window.removeEventListener(ITEM_UNTAGGED_EVENT, untagged);
+      window.removeEventListener(OPEN_CHIP_EVENT, open);
+    };
+  }, [openChip]);
+
   useEffect(() => { if (ready) loadItems(1); }, [ready, loadItems]);
 
+  // Aggiornamento automatico: ogni minuto con la scheda visibile, e subito quando si torna sulla scheda.
+  // Gli elementi nuovi entrano in cima senza ricaricare la lista (posizione, selezione e pagine restano)
+  const refreshRef = useRef(async () => {});
+  refreshRef.current = async () => {
+    loadSources();
+    if (!ready || loading || restoreRef.current) return;
+    const query = itemsQuery(1);
+    try {
+      const res = await watchApi.items(await withEnglish(query));
+      // Nel frattempo i filtri sono cambiati: la risposta non vale più
+      if (JSON.stringify(query) !== JSON.stringify(itemsQueryRef.current(1))) return;
+      setItems((prev) => {
+        const have = new Set(prev.map((i) => i.id));
+        const fresh = res.data.filter((i) => !have.has(i.id));
+        if (fresh.length === 0) return prev;
+        // Di solito i nuovi sono i più recenti; l'ordinamento copre quelli arrivati con una data più vecchia
+        return [...fresh, ...prev].sort((a, b) => b.listedAt.localeCompare(a.listedAt));
+      });
+      setTotal(res.meta.total);
+    } catch { /* si riprova al giro successivo */ }
+  };
+  const itemsQueryRef = useRef(itemsQuery);
+  itemsQueryRef.current = itemsQuery;
   useEffect(() => {
-    const t = setInterval(loadSources, 60_000);
-    return () => clearInterval(t);
-  }, [loadSources]);
+    const tick = () => { if (document.visibilityState === 'visible') refreshRef.current(); };
+    const t = setInterval(tick, 60_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', tick); };
+  }, []);
 
-  const sourceList = sources ?? [];
+  const sourceList = useMemo(() => (sources ?? []).filter((s) => !s.sourceType || !isTypeOff(offKinds, s.sourceType, s.category ?? null)), [sources, offKinds]);
   const expiredCreds = credentials.filter((c) => c.status === 'EXPIRED');
 
   // Il controllo delle fonti può aver appena segnato un accesso come scaduto: allinea l'header
   useEffect(() => {
     window.dispatchEvent(new Event(CREDENTIALS_CHANGED_EVENT));
   }, [expiredCreds.length]);
-  const totalUnread = sourceList.reduce((s, x) => s + x.unreadCount, 0);
+  // Le categorie escluse da "Tutti" non contano nel totale né nell'intestazione (restano nel loro contatore)
+  const inAll = (x: WatchSource) => !x.category || !hiddenCats.has(x.category);
+  const totalUnread = sourceList.reduce((s, x) => s + (inAll(x) ? x.unreadCount : 0), 0);
   // Il contatore nell'intestazione non conta le fonti in riepilogo: arrivano una volta al giorno
-  const headerUnread = sourceList.reduce((s, x) => s + (x.delivery === 'DIGEST' ? 0 : x.unreadCount), 0);
+  const headerUnread = sourceList.reduce((s, x) => s + (x.delivery === 'DIGEST' || !inAll(x) ? 0 : x.unreadCount), 0);
 
   // Allinea il contatore nell'header (solo dopo il primo caricamento)
   useEffect(() => {
@@ -319,7 +641,7 @@ export default function UpdatesPage() {
   const grouped = useMemo(() => {
     const days: { day: string; items: WatchItem[]; groups: ItemGroup[] }[] = [];
     for (const it of items) {
-      const day = dayLabel(it.firstSeenAt);
+      const day = dayLabel(it.listedAt);
       const last = days[days.length - 1];
       if (last && last.day === day) last.items.push(it);
       else days.push({ day, items: [it], groups: [] });
@@ -331,6 +653,128 @@ export default function UpdatesPage() {
     }
     return days;
   }, [items, layout.groupSimilar]);
+
+  // Pagina di ogni riga (elemento o gruppo) nel suo giorno: serve a mostrare la pagina giusta
+  // quando la selezione o il ripristino della posizione finiscono su una riga non visibile
+  const rowPages = useMemo(() => {
+    const map = new Map<string, { day: string; page: number }>();
+    for (const d of grouped) {
+      d.groups.forEach((g, i) => {
+        const at = { day: d.day, page: Math.floor(i / DAY_PAGE_SIZE) };
+        map.set(`${d.day}|${g.key}`, at);
+        for (const it of g.items) map.set(it.id, at);
+      });
+    }
+    return map;
+  }, [grouped]);
+
+  const dayPageOf = (day: string, count: number) =>
+    Math.min(dayPages[day] ?? 0, Math.max(0, Math.ceil(count / DAY_PAGE_SIZE) - 1));
+
+  // A pagine, un giorno viene dopo l'ultima pagina di quello prima: sotto la prima pagina di
+  // "Oggi" non deve comparire "Ieri" quando restano notizie di oggi da vedere
+  const shownDays = useMemo(() => {
+    if (continuous) return grouped;
+    const stop = grouped.findIndex((d) => {
+      const last = Math.ceil(d.groups.length / DAY_PAGE_SIZE) - 1;
+      return Math.min(dayPages[d.day] ?? 0, last) < last;
+    });
+    return stop < 0 ? grouped : grouped.slice(0, stop + 1);
+  }, [continuous, grouped, dayPages]);
+
+  // Titoli non in italiano: traduzione tra parentesi sotto l'originale, salvata sul server
+  // la prima volta (titleIt) e richiesta al traduttore solo per i titoli che ne sono privi
+  const savedTitles = useMemo(() => {
+    const saved = new Map<string, string>();
+    for (const it of items) if (it.titleIt) saved.set(it.title, it.titleIt);
+    return saved;
+  }, [items]);
+  const [, setTitlesTranslated] = useState(0);
+  useEffect(() => {
+    const titles = new Set<string>();
+    for (const d of grouped) {
+      for (const g of d.groups) {
+        if (g.digest) continue;
+        titles.add(g.title);
+        for (const it of g.items) titles.add(it.title);
+      }
+    }
+    const missing = [...titles].filter((t) => t.trim() && !savedTitles.has(t) && !titleTranslations.has(t));
+    if (missing.length === 0) return;
+    // Segnati subito: nessuna seconda richiesta per gli stessi titoli mentre la prima è in corso
+    for (const t of missing) titleTranslations.set(t, null);
+    translateTexts(missing)
+      .then(({ texts, langs }) => {
+        missing.forEach((t, i) => {
+          const tr = texts[i]?.trim();
+          const lang = langs[i];
+          // lang può mancare (riga senza codice lingua): in quel caso vale il confronto col testo
+          if (tr && !lang?.startsWith('it') && tr.toLowerCase() !== t.trim().toLowerCase()) titleTranslations.set(t, tr);
+        });
+        // Salvate sul server: così i titoli si trovano anche cercando in italiano
+        const pairs = missing.flatMap((t) => { const it = titleTranslations.get(t); return it ? [{ title: t, it }] : []; });
+        for (let i = 0; i < pairs.length; i += 200) watchApi.saveTitleTranslations(pairs.slice(i, i + 200)).catch(() => {});
+        setTitlesTranslated((n) => n + 1);
+      })
+      // Traduttore non raggiungibile: si riprova al prossimo aggiornamento della lista
+      .catch(() => { for (const t of missing) titleTranslations.delete(t); });
+  }, [grouped, savedTitles]);
+
+  const titleTr = (title: string) => {
+    const tr = savedTitles.get(title) ?? titleTranslations.get(title);
+    return tr ? <span className="title-tr" lang="it">({tr})</span> : null;
+  };
+
+  /** Mostra la pagina del giorno che contiene la riga; true se è cambiata. */
+  function showRowPage(id: string): boolean {
+    const at = rowPages.get(id);
+    if (!at) return false;
+    const next = { ...dayPages, [at.day]: at.page };
+    // Un giorno si vede solo dall'ultima pagina di quelli prima
+    for (const d of grouped) {
+      if (d.day === at.day) break;
+      next[d.day] = Math.max(0, Math.ceil(d.groups.length / DAY_PAGE_SIZE) - 1);
+    }
+    if (Object.keys(next).every((day) => (dayPages[day] ?? 0) === next[day])) return false;
+    setDayPages(next);
+    return true;
+  }
+
+  function goDayPage(day: string, to: number) {
+    // La selezione da tastiera resterebbe sulla pagina lasciata
+    if (cursorId && rowPages.get(cursorId)?.day === day) setCursorId(null);
+    setDayPages((prev) => ({ ...prev, [day]: Math.max(0, to) }));
+    // La nuova pagina parte dall'inizio, sia nel riquadro del giorno sia nella pagina
+    requestAnimationFrame(() => {
+      const sec = document.querySelector<HTMLElement>(`[data-day="${CSS.escape(day)}"]`);
+      if (!sec) return;
+      const list = sec.querySelector<HTMLElement>('.timeline-list');
+      if (list) list.scrollTop = 0;
+      if (sec.getBoundingClientRect().top < listTop(listScroller())) sec.scrollIntoView({ block: 'start' });
+    });
+  }
+
+  // Ultimo giorno a pagine: se la pagina dopo quella mostrata non è completa si scaricano
+  // subito gli elementi successivi, così arrivandoci è già piena
+  useEffect(() => {
+    if (continuous || loading || !ready || restoreRef.current || items.length >= total || grouped.length === 0) return;
+    const { day, groups: dayGroups } = grouped[grouped.length - 1];
+    if (dayGroups.length < DAY_PAGE_SIZE) return;
+    if ((dayPageOf(day, dayGroups.length) + 2) * DAY_PAGE_SIZE > dayGroups.length) loadItems(page + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [continuous, grouped, dayPages, loading, ready, items.length, total, page, loadItems]);
+
+  // Lista continua: avvicinandosi al fondo si scarica il blocco successivo
+  useEffect(() => {
+    const el = loadMoreRef.current;
+    if (!continuous || !el || loading || !ready || restoreRef.current) return;
+    const io = new IntersectionObserver(
+      ([entry]) => { if (entry.isIntersecting) loadItems(page + 1); },
+      { root: listScroller(), rootMargin: '400px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [continuous, loading, ready, items.length, total, page, loadItems]);
 
   function toggleGroup(id: string) {
     setExpanded((prev) => {
@@ -418,12 +862,35 @@ export default function UpdatesPage() {
 
   async function save(item: WatchItem) {
     try {
-      const updated = await watchApi.saveItem(item.id);
+      const { savedFolder, savedParent, ...updated } = await watchApi.saveItem(item.id);
       setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, ...updated, source: i.source } : i)));
       if (!item.isRead) adjustUnread(item.sourceId, -1);
-      ui.toast('Salvato tra i segnalibri');
+      const where = savedFolder ? `Salvato in “${savedFolder.name}”` : 'Salvato tra i segnalibri';
+      ui.toast(savedParent ? `${where}, sotto “${savedParent.title}”` : where, {
+        action: { label: 'Cambia', onClick: () => void pickSavedFolder(updated.savedBookmarkId!, savedFolder?.id ?? '') },
+      });
     } catch (err) {
       ui.toast(`Salvataggio non riuscito: ${(err as Error).message}`, { kind: 'error' });
+    }
+  }
+
+  async function pickSavedFolder(bookmarkId: string, folderId: string) {
+    try {
+      setMoveSaved({ bookmarkId, folderId, folders: await foldersApi.list() });
+    } catch {
+      ui.toast('Cartelle non disponibili. Riprova.', { kind: 'error' });
+    }
+  }
+
+  async function moveSavedBookmark() {
+    if (!moveSaved) return;
+    try {
+      await bookmarksApi.update(moveSaved.bookmarkId, { folderId: moveSaved.folderId || null });
+      const name = moveSaved.folders.find((f) => f.id === moveSaved.folderId)?.name;
+      setMoveSaved(null);
+      ui.toast(name ? `Spostato in “${name}”` : 'Spostato in Senza categoria');
+    } catch {
+      ui.toast('Spostamento non riuscito. Riprova.', { kind: 'error' });
     }
   }
 
@@ -473,6 +940,13 @@ export default function UpdatesPage() {
 
   /* ── Azioni fonte ────────────────────────────────────────────────────────── */
   const current = sourceList.find((s) => s.id === activeSource) ?? null;
+  const currentSite = current ? siteOf(current.url) : '';
+  const currentCredential = credentials.find((c) => currentSite === c.domain || currentSite.endsWith(`.${c.domain}`));
+  /** Dove cerca la barra di ricerca: la selezione attiva, altrimenti ovunque. */
+  const searchScope = current ? `in «${current.name}»`
+    : activeSite ? `in ${activeSite}`
+    : activeCategory ? (activeCategory === '-' ? 'nelle fonti senza categoria' : `in «${activeCategory}»`)
+    : 'in tutti gli aggiornamenti';
 
   // Fonti raggruppate per sito, nell'ordine in cui compaiono
   const groups = useMemo(() => {
@@ -527,8 +1001,9 @@ export default function UpdatesPage() {
   // Ricerca nella colonna Fonti: per nome, indirizzo, sito o categoria
   const query = fold(sourceQuery.trim());
   const visibleSections = useMemo(() => {
-    if (!query) return sections;
-    return sections
+    const scoped = scopeCategory ? sections.filter((sec) => (sec.category ?? NO_CATEGORY) === scopeCategory) : sections;
+    if (!query) return scoped;
+    return scoped
       .map((sec) => {
         if (sec.category && fold(sec.category).includes(query)) return sec;
         const groupsF = sec.groups
@@ -542,7 +1017,7 @@ export default function UpdatesPage() {
         return { ...sec, groups: groupsF };
       })
       .filter((sec) => sec.groups.length > 0);
-  }, [sections, query]);
+  }, [sections, query, scopeCategory]);
   const visibleGroups = visibleSections.flatMap((sec) => sec.groups);
   const flatVisibleSources = visibleGroups.flatMap((g) => g.sources);
 
@@ -555,8 +1030,31 @@ export default function UpdatesPage() {
   function selectCategory(category: string) {
     focusFirstRef.current = true;
     setActiveCategory(category);
+    setScopeCategory(category);
     setActiveSource(null);
     setActiveSite(null);
+  }
+
+  /** Spegne o riaccende un tipo di fonte: i suoi aggiornamenti spariscono ma si continuano a controllare. */
+  // Dentro una categoria vale solo per quella (se il tipo non è già spento ovunque)
+  async function toggleKind(kind: SourceType, category: string | null) {
+    const previous = offKinds;
+    const next = new Set(offKinds);
+    const key = category && !offKinds.has(kind) ? `${kind}|${category}` : kind;
+    if (next.has(key)) next.delete(key); else next.add(key);
+    setOffKinds(next);
+    // La fonte aperta è di un tipo appena spento: si torna alla categoria o a tutte
+    const open = activeSource ? (sources ?? []).find((x) => x.id === activeSource) : undefined;
+    if (open?.sourceType && isTypeOff(next, open.sourceType, open.category ?? null)) {
+      if (category) selectCategory(category); else selectSource(null);
+    }
+    try {
+      await watchApi.setHiddenKinds([...next]);
+      await Promise.all([loadItems(1), loadSources()]);
+    } catch {
+      setOffKinds(previous);
+      ui.toast('Non sono riuscito a cambiare i tipi di fonte. Riprova.', { kind: 'error' });
+    }
   }
 
   /**
@@ -664,8 +1162,27 @@ export default function UpdatesPage() {
     try {
       await watchApi.renameCategory(from, to);
       setSources((prev) => prev && prev.map((s) => (s.category === from ? { ...s, category: to } : s)));
+      if (hiddenCats.has(from)) setHiddenCats((prev) => new Set([...prev].map((c) => (c === from ? to : c))));
       if (activeCategory === from) setActiveCategory(to);
+      if (scopeCategory === from) setScopeCategory(to);
       ui.toast(categoryNames.includes(to) ? `Fonti unite in “${to}”` : 'Categoria rinominata');
+    } catch {
+      ui.toast('Operazione non riuscita. Riprova.', { kind: 'error' });
+    }
+  }
+
+  /** Esclude (o riammette) la categoria da "Tutte le fonti": i suoi aggiornamenti restano nella categoria. */
+  async function toggleHiddenFromAll(name: string) {
+    const hide = !hiddenCats.has(name);
+    try {
+      await watchApi.setCategoryHidden(name, hide);
+      setHiddenCats((prev) => {
+        const next = new Set(prev);
+        if (hide) next.add(name); else next.delete(name);
+        return next;
+      });
+      if (!activeSource && !activeSite && !activeCategory) loadItems(1);
+      ui.toast(hide ? `“${name}” non compare più in Tutte le fonti` : `“${name}” torna in Tutte le fonti`);
     } catch {
       ui.toast('Operazione non riuscita. Riprova.', { kind: 'error' });
     }
@@ -685,7 +1202,9 @@ export default function UpdatesPage() {
     try {
       await watchApi.renameCategory(name, null);
       setSources((prev) => prev && prev.map((s) => (s.category === name ? { ...s, category: null } : s)));
+      setHiddenCats((prev) => new Set([...prev].filter((c) => c !== name)));
       if (activeCategory === name) setActiveCategory(null);
+      if (scopeCategory === name) setScopeCategory(null);
       ui.toast('Categoria tolta');
     } catch {
       ui.toast('Operazione non riuscita. Riprova.', { kind: 'error' });
@@ -715,6 +1234,9 @@ export default function UpdatesPage() {
     setActiveSource(id);
     setActiveSite(null);
     setActiveCategory(null);
+    // Una fonte fuori dalla categoria filtrata (o "tutte") toglie il filtro della colonna
+    const inScope = id && sourceList.some((x) => x.id === id && (x.category ?? NO_CATEGORY) === scopeCategory);
+    if (!inScope) setScopeCategory(null);
   }
 
   function selectSite(site: string) {
@@ -722,6 +1244,24 @@ export default function UpdatesPage() {
     setActiveSite(site);
     setActiveSource(null);
     setActiveCategory(null);
+    if (!sourceList.some((x) => siteOf(x.url) === site && (x.category ?? NO_CATEGORY) === scopeCategory)) setScopeCategory(null);
+  }
+
+  const hasFilters = !!(activeSource || activeSite || activeCategory || scopeCategory || onlyUnread || itemQuery || searchQ || activeTag || sourceQuery);
+
+  /** Torna a tutti gli aggiornamenti di tutte le fonti, senza ricerca. */
+  function resetFilters() {
+    focusFirstRef.current = true;
+    setActiveSource(null);
+    setActiveSite(null);
+    setActiveCategory(null);
+    setScopeCategory(null);
+    setOnlyUnread(false);
+    setItemQuery('');
+    setSearchQ('');
+    setActiveTag(null);
+    setSourceQuery('');
+    setCursorId(null);
   }
 
   async function toggleActive(s: WatchSource) {
@@ -885,6 +1425,9 @@ export default function UpdatesPage() {
     setPreviewId(null);
   }
 
+  // Cambiando fonte (o sito/categoria) l'anteprima della fonte precedente si chiude
+  useEffect(() => { setPreviewId(null); }, [activeSource, activeSite, activeCategory]);
+
   // Il gestore viene riletto a ogni render: usa sempre lo stato aggiornato
   const keyHandler = useRef<(e: KeyboardEvent) => void>(() => {});
   keyHandler.current = (e: KeyboardEvent) => {
@@ -906,15 +1449,28 @@ export default function UpdatesPage() {
     switch (e.key) {
       case 'j': e.preventDefault(); move(idx < 0 ? 0 : idx + 1); break;
       case 'k': e.preventDefault(); move(idx < 0 ? 0 : idx - 1); break;
-      case 'o':
       case 'Enter': {
         if (!row) return;
         // Invio su un pulsante o link mantiene il suo comportamento
-        if (e.key === 'Enter' && el && el !== document.body) return;
+        if (el && el !== document.body) return;
+        e.preventDefault();
+        openPreview(row.item ?? groupTarget(row.group));
+        break;
+      }
+      case 'o': {
+        if (!row) return;
         e.preventDefault();
         const target = row.item ?? groupTarget(row.group);
         window.open(target.url, '_blank', 'noopener,noreferrer');
         if (row.item) setRead(row.item, true); else setReadMany(row.group.items, true);
+        break;
+      }
+      case 'v': {
+        // Nel viewer remoto: l'anteprima aperta, altrimenti la riga selezionata
+        const target = previewItem ?? (row ? row.item ?? groupTarget(row.group) : null);
+        if (!target || !viewerAvailable) return;
+        e.preventDefault();
+        setRead(target, true).finally(() => { window.location.href = viewerItemHref(target.id, pageHref(target.id)); });
         break;
       }
       case 'm':
@@ -950,6 +1506,11 @@ export default function UpdatesPage() {
         if (!layout.sidebarOpen) updateLayout({ sidebarOpen: true });
         setTimeout(() => sourceSearchRef.current?.focus(), 0);
         break;
+      case 'f':
+        e.preventDefault();
+        itemSearchRef.current?.focus();
+        itemSearchRef.current?.select();
+        break;
       case 'p': {
         if (!row) return;
         e.preventDefault();
@@ -957,6 +1518,18 @@ export default function UpdatesPage() {
         if (previewId === target.id) closePreview(); else openPreview(target);
         break;
       }
+      case 't':
+        // Traduci / originale nell'anteprima aperta
+        if (!previewId) return;
+        e.preventDefault();
+        document.querySelector<HTMLButtonElement>('[data-translate-toggle]')?.click();
+        break;
+      case 'r':
+        // Riassunto a punti dell'anteprima aperta
+        if (!previewId) return;
+        e.preventDefault();
+        document.querySelector<HTMLButtonElement>('[data-summary-toggle]')?.click();
+        break;
       case '?': e.preventDefault(); setShowShortcuts(true); break;
       case 'Escape':
         if (previewId) closePreview(); else setCursorId(null);
@@ -970,28 +1543,100 @@ export default function UpdatesPage() {
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
-  // La riga selezionata resta visibile
+  // La riga selezionata resta visibile (anche su un'altra pagina del giorno: prima si mostra quella)
+  const pendingReveal = useRef<string | null>(null);
   useEffect(() => {
     if (!cursorId) return;
-    document.querySelector(`[data-row="${CSS.escape(cursorId)}"]`)?.scrollIntoView({ block: 'nearest' });
+    if (showRowPage(cursorId)) { pendingReveal.current = cursorId; return; }
+    revealRow(cursorId, 'nearest');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cursorId]);
-
-  // Ritorno dal viewer: la riga aperta torna al centro e selezionata. Se è più in basso
-  // della prima pagina caricata, si caricano le successive (al massimo fino a 5).
   useEffect(() => {
-    const at = returnRowRef.current;
-    if (!at || loading) return;
-    const row = document.querySelector(`[data-row="${CSS.escape(at)}"]`);
-    if (row) {
-      returnRowRef.current = null;
-      row.scrollIntoView({ block: 'center' });
-      setCursorId(at);
-    } else if (items.length < total && page < 5) {
-      loadItems(page + 1);
-    } else {
-      returnRowRef.current = null;
-    }
-  }, [items, loading, total, page, loadItems]);
+    const id = pendingReveal.current;
+    pendingReveal.current = null;
+    if (id) revealRow(id, 'nearest');
+  }, [dayPages]);
+
+  // Ritorno sulla pagina: si torna alla riga di prima (quella aperta nel viewer al centro,
+  // altrimenti la prima visibile alla stessa altezza). Se è più in basso delle pagine
+  // caricate si caricano le successive, almeno quante erano caricate prima di uscire.
+  useEffect(() => {
+    const r = restoreRef.current;
+    if (!r || loading || !ready) return;
+    // La riga di prima può stare su un'altra pagina del giorno: prima si mostra quella
+    const known = (r.at && rowPages.has(r.at) ? r.at : null) ?? r.ids.find((id) => rowPages.has(id));
+    if (known && showRowPage(known)) return;
+    const found = r.ids.find((id) => document.querySelector(`[data-row="${CSS.escape(id)}"]`));
+    const maxPages = Math.min(POS_MAX_PAGES, Math.max(r.pages + 1, 5));
+    // Si ricaricano le pagine di prima (altrimenti sotto la riga manca la lista e non si può
+    // riportarla alla stessa altezza); la riga aperta nel viewer è la prima scelta
+    const more = !found || page < r.pages || (r.at && found !== r.at);
+    if (more && items.length < total && page < maxPages) { loadItems(page + 1); return; }
+    restoreRef.current = null;
+    if (!found) return;
+    const cursor = r.cursorId && document.querySelector(`[data-row="${CSS.escape(r.cursorId)}"]`) ? r.cursorId : null;
+    if (cursor) setCursorId(cursor);
+    // Le righe fuori schermo hanno un'altezza stimata (content-visibility): dopo il primo
+    // scorrimento quelle vere spostano la lista, quindi si corregge finché la riga sta ferma
+    const offset = found === r.at ? null : r.offset;
+    restoringRef.current = true;
+    let tries = 0;
+    const settle = () => {
+      const row = document.querySelector<HTMLElement>(`[data-row="${CSS.escape(found)}"]`);
+      if (!row) { restoringRef.current = false; return; }
+      const pane = listScroller();
+      const top = listTop(pane);
+      const want = offset ?? ((pane ? pane.clientHeight : window.innerHeight - top) - row.offsetHeight) / 2;
+      const delta = row.getBoundingClientRect().top - top - want;
+      if (Math.abs(delta) > 1) { if (pane) pane.scrollTop += delta; else window.scrollBy(0, delta); }
+      if (++tries < 12 && (Math.abs(delta) > 1 || tries < 4)) setTimeout(settle, 60);
+      else restoringRef.current = false;
+    };
+    settle();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, loading, ready, total, page, loadItems, rowPages, dayPages]);
+
+  // Salvataggio della posizione: durante lo scorrimento, al cambio di selezione e uscendo
+  const savePosRef = useRef(() => {});
+  savePosRef.current = () => {
+    // Mentre si ripristina, la lista non è ancora quella di prima
+    if (restoreRef.current || restoringRef.current || loading) return;
+    const rows = [...document.querySelectorAll<HTMLElement>('.timeline-pane [data-row]')];
+    if (rows.length === 0) return;
+    const pane = listScroller();
+    const top = listTop(pane);
+    const i = rows.findIndex((r) => r.getBoundingClientRect().bottom > top + 1);
+    if (i < 0) return;
+    const pos: SavedPos = {
+      href: pageHref(),
+      ids: rows.slice(i, i + POS_IDS).map((r) => r.dataset.row!),
+      offset: rows[i].getBoundingClientRect().top - top,
+      pages: page,
+      cursorId,
+      t: Date.now(),
+    };
+    try { sessionStorage.setItem(POS_KEY, JSON.stringify(pos)); } catch { /* storage non disponibile: niente ritorno */ }
+  };
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onScroll = () => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = undefined; savePosRef.current(); }, 250);
+    };
+    const flush = () => savePosRef.current();
+    // capture: arriva anche lo scorrimento del riquadro su telefono
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    window.addEventListener('pagehide', flush);
+    // Clic su un link verso un'altra pagina: si salva prima di uscire
+    document.addEventListener('click', flush, true);
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true });
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('click', flush, true);
+      clearTimeout(timer);
+    };
+  }, []);
+  useEffect(() => { savePosRef.current(); }, [cursorId, items]);
 
   // Nuova fonte scelta: selezionato il primo elemento (il più recente, di solito in "Oggi"), lista in cima
   useEffect(() => {
@@ -1000,7 +1645,10 @@ export default function UpdatesPage() {
     const first = navRows[0];
     if (!first) return;
     setCursorId(first.id);
-    document.querySelector(`[data-row="${CSS.escape(first.id)}"]`)?.scrollIntoView({ block: 'center' });
+    // Telefono: la colonna torna in cima, così si vedono nome e azioni della fonte scelta
+    const pane = scrollingPane();
+    if (pane) pane.scrollTop = 0;
+    else revealRow(first.id, 'center');
   }, [focusFirst, navRows]);
 
   /* ── Colonna Fonti: un sito con le sue fonti ─────────────────────────────── */
@@ -1078,6 +1726,7 @@ export default function UpdatesPage() {
                                 ? <MessagesSquare size={14} style={{ color: 'var(--text-faint)', flexShrink: 0 }} aria-hidden="true" />
                                 : <LayoutList size={14} style={{ color: 'var(--text-faint)', flexShrink: 0 }} aria-hidden="true" />}
                       <span className="bookmark-title" style={layout.wrapSourceNames ? { whiteSpace: 'normal', overflowWrap: 'anywhere' } : undefined}>{s.name}</span>
+                      <SourceKindIcon source={s} />
                       {s.fetcher === 'EXTENSION' && <Puzzle size={12} className="shrink-0 text-fg-faint" aria-label="Controllata dall'estensione del browser" />}
                       {s.delivery === 'INSTANT' && <Bell size={12} className="shrink-0 text-fg-faint" aria-label="Notifica subito" />}
                       {s.delivery === 'DIGEST' && <Newspaper size={12} className="shrink-0 text-fg-faint" aria-label="Riepilogo giornaliero" />}
@@ -1100,24 +1749,28 @@ export default function UpdatesPage() {
                       href={s.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="icon-btn icon-btn-sm shrink-0"
+                      className="icon-btn icon-btn-sm shrink-0 hide-mobile"
                       aria-label={`Apri ${s.name} nel browser`}
                       title={`Apri ${siteOf(s.url)}`}
                     >
                       <ExternalLink size={13} aria-hidden="true" />
                     </a>
+                    <span className="hide-mobile shrink-0 inline-flex">
+                      <ProxyOpenButton url={s.url} size={13} className="icon-btn icon-btn-sm" />
+                    </span>
                     {viewerAvailable && (
                       // <a> e non <Link>: /viewer non fa parte dell'app Next
                       <a
                         href={viewerSourceHref(s.id, pageHref())}
-                        className="icon-btn icon-btn-sm shrink-0"
+                        className="icon-btn icon-btn-sm shrink-0 hide-mobile"
                         aria-label={`Apri ${s.name} nel viewer remoto`}
                         title="Apri nel viewer remoto"
                       >
                         <MonitorSmartphone size={13} aria-hidden="true" />
                       </a>
                     )}
-                    <span className="row-actions">
+                    {/* Su telefono modifica ed elimina stanno nella testata della fonte scelta */}
+                    <span className="row-actions hide-mobile">
                       <button type="button" className="icon-btn icon-btn-sm" onClick={() => setEditingSource(s)} aria-label={`Modifica ${s.name}`} title="Modifica">
                         <Pencil size={13} aria-hidden="true" />
                       </button>
@@ -1139,6 +1792,18 @@ export default function UpdatesPage() {
   const rowPad = layout.compact ? '6px 6px 6px 14px' : '10px 6px 10px 14px';
   const titleClass = `${layout.wrapTitles ? 'block break-words' : 'block truncate'} ${layout.compact ? 'text-[13px]' : 'text-[14px]'} hover:underline`;
 
+  /**
+   * Tutti gli articoli della fonte. Prima di uscire l'indirizzo di questa pagina prende la riga
+   * di partenza (at): con Indietro la lista torna com'era, su quella riga.
+   */
+  function openSourceOf(e: React.MouseEvent<HTMLAnchorElement>, it: WatchItem) {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    window.history.replaceState({}, '', pageHref(it.id));
+    window.location.assign(e.currentTarget.href);
+  }
+
   function renderItem(it: WatchItem, nested = false) {
     return (
       <li
@@ -1146,8 +1811,8 @@ export default function UpdatesPage() {
         data-row={it.id}
         className={`bookmark-item ${cursorId === it.id ? 'kbd-cursor' : ''} ${previewId === it.id ? 'is-previewed' : ''}`}
         onClick={(e) => {
-          // Un clic sulla riga (non su link o pulsanti) apre l'anteprima
-          if ((e.target as HTMLElement).closest('a, button')) return;
+          // Un clic sulla riga (non su link o pulsanti) apre l'anteprima; non dopo aver selezionato una parola
+          if ((e.target as HTMLElement).closest('a, button') || hasTextSelection()) return;
           setCursorId(it.id);
           openPreview(it);
         }}
@@ -1158,36 +1823,60 @@ export default function UpdatesPage() {
           style={{ width: 7, height: 7, background: it.isRead ? 'transparent' : 'var(--accent)' }}
           aria-hidden="true"
         />
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1" data-tag-item={it.id}>
           <a
             href={it.url}
             target="_blank"
             rel="noopener noreferrer"
             className={titleClass}
+            // Senza trascinamento del link si può selezionare una parola del titolo (per taggarla)
+            draggable={false}
             style={{ fontWeight: it.isRead ? 400 : 600, color: it.isRead ? 'var(--text-muted)' : 'var(--text-strong)' }}
-            onClick={() => setRead(it, true)}
+            // Clic: prima l'anteprima, il sito si apre dal suo pulsante. Ctrl/Cmd/Maiusc + clic aprono il link
+            onClick={(e) => {
+              if (e.ctrlKey || e.metaKey || e.shiftKey) { setRead(it, true); return; }
+              e.preventDefault();
+              if (hasTextSelection()) return;
+              setCursorId(it.id);
+              openPreview(it);
+            }}
             onAuxClick={(e) => { if (e.button === 1) setRead(it, true); }}
           >
             {!it.isRead && <span className="sr-only">Non letto: </span>}
+            <KindIcon item={it} />
             {it.title}
+            {titleTr(it.title)}
           </a>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5 text-xs text-fg-faint">
-            {!nested && <><span>{it.source.name}</span><span aria-hidden="true">·</span></>}
-            <time dateTime={it.firstSeenAt} className="tabular-nums">{fmtTime.format(new Date(it.firstSeenAt))}</time>
+            {!nested && <>
+              {activeSource === it.sourceId
+                ? <span>{it.source.name}</span>
+                : (
+                  <a href={updatesHref({ source: it.sourceId, site: null, category: null, unread: false, q: '' })} className="source-link" onClick={(e) => openSourceOf(e, it)} title={`Tutti gli articoli di ${it.source.name}`}>
+                    {it.source.name}
+                  </a>
+                )}
+              <span aria-hidden="true">·</span>
+            </>}
+            <time dateTime={it.listedAt} className="tabular-nums">{fmtTime.format(new Date(it.listedAt))}</time>
             {it.kind === 'UPDATED' && <span style={{ color: 'var(--warning)' }}>· aggiornato</span>}
             {it.matchedTerms.map((t) => <span key={t} className="chip">{t}</span>)}
+            <ItemTags itemId={it.id} tags={it.tags} onOpen={openChip} onRemoved={() => {}} />
             {it.savedBookmarkId && <span style={{ color: 'var(--success)' }}>· salvato</span>}
           </div>
         </div>
         <span className="row-actions">
-          <button type="button" className="icon-btn" onClick={() => { setCursorId(it.id); openPreview(it); }} aria-label="Anteprima" title="Anteprima (p)">
+          <button type="button" className="icon-btn hide-mobile" onClick={() => { setCursorId(it.id); openPreview(it); }} aria-label="Anteprima" title="Anteprima (p)">
             <Eye size={15} aria-hidden="true" />
           </button>
           {viewerAvailable && (
-            <a href={viewerItemHref(it.id, pageHref(it.id))} className="icon-btn" onClick={(e) => openInViewer(e, it)} aria-label="Apri nel viewer remoto" title="Apri nel viewer remoto">
+            <a href={viewerItemHref(it.id, pageHref(it.id))} className="icon-btn hide-mobile" onClick={(e) => openInViewer(e, it)} aria-label="Apri nel viewer remoto" title="Apri nel viewer remoto">
               <MonitorSmartphone size={15} aria-hidden="true" />
             </a>
           )}
+          <span className="hide-mobile inline-flex">
+            <ProxyOpenButton url={it.url} onOpen={() => setRead(it, true)} />
+          </span>
           <button
             type="button"
             className="icon-btn"
@@ -1198,7 +1887,7 @@ export default function UpdatesPage() {
             {it.isRead ? <Circle size={15} aria-hidden="true" /> : <Check size={15} aria-hidden="true" />}
           </button>
           {!it.savedBookmarkId && (
-            <button type="button" className="icon-btn" onClick={() => save(it)} aria-label="Salva tra i segnalibri" title="Salva tra i segnalibri">
+            <button type="button" className="icon-btn hide-mobile" onClick={() => save(it)} aria-label="Salva tra i segnalibri" title="Salva tra i segnalibri">
               <BookmarkPlus size={15} aria-hidden="true" />
             </button>
           )}
@@ -1246,12 +1935,19 @@ export default function UpdatesPage() {
               rel="noopener noreferrer"
               className={titleClass}
               style={{ fontWeight: unread.length > 0 ? 600 : 400, color: unread.length > 0 ? 'var(--text-strong)' : 'var(--text-muted)' }}
-              onClick={() => setReadMany(g.items, true)}
+              onClick={(e) => {
+                if (e.ctrlKey || e.metaKey || e.shiftKey) { setReadMany(g.items, true); return; }
+                e.preventDefault();
+                setCursorId(id);
+                openPreview(target);
+              }}
               onAuxClick={(e) => { if (e.button === 1) setReadMany(g.items, true); }}
             >
               {g.digest && <Newspaper size={13} className="inline mr-1.5 -mt-0.5 text-fg-faint" aria-hidden="true" />}
               {g.thread && <MessagesSquare size={13} className="inline mr-1.5 -mt-0.5 text-fg-faint" aria-hidden="true" />}
+              {!g.digest && !g.thread && <KindIcon item={target} />}
               {g.title}
+              {!g.digest && titleTr(g.title)}
             </a>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5 text-xs text-fg-faint">
               <button
@@ -1266,19 +1962,19 @@ export default function UpdatesPage() {
               </button>
               <span>{sourceNames.join(', ')}</span>
               <span aria-hidden="true">·</span>
-              <time dateTime={g.items[0].firstSeenAt} className="tabular-nums">
-                {fmtTime.format(new Date(g.items[g.items.length - 1].firstSeenAt))}–{fmtTime.format(new Date(g.items[0].firstSeenAt))}
+              <time dateTime={g.items[0].listedAt} className="tabular-nums">
+                {fmtTime.format(new Date(g.items[g.items.length - 1].listedAt))}–{fmtTime.format(new Date(g.items[0].listedAt))}
               </time>
             </div>
           </div>
           <span className="row-actions">
-            <button type="button" className="icon-btn" onClick={() => { setCursorId(id); openPreview(target); }} aria-label="Anteprima" title={g.thread ? 'Anteprima del primo post da leggere (p)' : 'Anteprima (p)'}>
+            <button type="button" className="icon-btn hide-mobile" onClick={() => { setCursorId(id); openPreview(target); }} aria-label="Anteprima" title={g.thread ? 'Anteprima del primo post da leggere (p)' : 'Anteprima (p)'}>
               <Eye size={15} aria-hidden="true" />
             </button>
             {viewerAvailable && (
               <a
                 href={viewerItemHref(target.id, pageHref(id))}
-                className="icon-btn"
+                className="icon-btn hide-mobile"
                 onClick={(e) => openInViewer(e, target)}
                 aria-label="Apri nel viewer remoto"
                 title={g.thread ? 'Apri nel viewer il primo post da leggere' : 'Apri nel viewer remoto'}
@@ -1286,6 +1982,9 @@ export default function UpdatesPage() {
                 <MonitorSmartphone size={15} aria-hidden="true" />
               </a>
             )}
+            <span className="hide-mobile inline-flex">
+              <ProxyOpenButton url={target.url} onOpen={() => setReadMany(g.items, true)} />
+            </span>
             <button
               type="button"
               className="icon-btn"
@@ -1308,12 +2007,95 @@ export default function UpdatesPage() {
   /* ── Render ──────────────────────────────────────────────────────────────── */
   return (
     <div className={previewItem ? 'has-preview' : undefined}>
+      <div ref={barRef} className="updates-bar">
       <div className="toolbar">
         <h1 className="page-title mr-2">Aggiornamenti</h1>
         <div className="tabs" role="tablist" aria-label="Filtro">
           <button type="button" role="tab" className="tab" aria-selected={!onlyUnread} onClick={() => setOnlyUnread(false)}>Tutti</button>
           <button type="button" role="tab" className="tab" aria-selected={onlyUnread} onClick={() => setOnlyUnread(true)}>Non letti</button>
         </div>
+        <Link href={magazineHref} className="btn btn-secondary btn-sm" title={magazineCategory ? `Rivista di «${magazineCategory === NO_CATEGORY ? 'Senza categoria' : magazineCategory}»` : 'Rivista: pochi aggiornamenti per fonte, divisi per categoria'}>
+          <Newspaper size={14} aria-hidden="true" />
+          <span>Rivista</span>
+        </Link>
+        <div className="kind-toggles" role="group" aria-label="Tipi di fonte">
+          {KIND_TOGGLES.map(({ kind, label, Icon }) => {
+            // In una categoria (scelta o della fonte aperta) l'interruttore vale per quella
+            const chosen = activeSource ? (sources ?? []).find((x) => x.id === activeSource) : undefined;
+            const cat = activeCategory && activeCategory !== NO_CATEGORY ? activeCategory : chosen?.category ?? null;
+            const on = !isTypeOff(offKinds, kind, cat);
+            const where = cat && !offKinds.has(kind) ? ` in “${cat}”` : ' ovunque';
+            // Fuori da una categoria: spento solo in alcune categorie
+            const partialIn = !cat && on ? [...offKinds].filter((k) => k.startsWith(`${kind}|`)).map((k) => k.slice(kind.length + 1)) : [];
+            return (
+              <button
+                key={kind}
+                type="button"
+                className={`kind-toggle ${partialIn.length ? 'is-partial' : ''}`}
+                aria-pressed={on}
+                onClick={() => toggleKind(kind, cat)}
+                title={partialIn.length ? `${label} spenti in: ${partialIn.join(', ')}. Clic per spegnerli ovunque` : on ? `Spegni ${label.toLowerCase()}${where}: i loro aggiornamenti non si vedono (ma si continuano a controllare)` : `Riaccendi ${label.toLowerCase()}${where}`}
+              >
+                <Icon size={14} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+        {(() => {
+          // Il menu Categoria dice il filtro attivo sulla colonna Fonti; il menu Fonte, con una
+          // fonte scelta da "tutte", elenca quelle della sua categoria
+          const chosen = activeSource ? sourceList.find((x) => x.id === activeSource) : undefined;
+          const filterCategory = activeCategory ?? scopeCategory;
+          const shownCategory = filterCategory ?? (chosen ? chosen.category ?? NO_CATEGORY : null);
+          const inCategory = sourceList
+            .filter((x) => !shownCategory || (x.category ?? NO_CATEGORY) === shownCategory)
+            .sort((a, b) => a.name.localeCompare(b.name, 'it'));
+          return (
+            // Su telefono con la colonna Fonti aperta i menu a tendina la ripeterebbero
+            <div className={`list-filters ${layout.sidebarOpen ? 'hide-mobile' : ''}`}>
+              {hasCategories && (
+                <>
+                  <label htmlFor="category-filter" className="sr-only">Categoria</label>
+                  <select
+                    id="category-filter"
+                    className="input list-filter"
+                    value={filterCategory ?? ''}
+                    onChange={(e) => (e.target.value ? selectCategory(e.target.value) : selectSource(null))}
+                  >
+                    <option value="">Tutte le categorie</option>
+                    {categoryNames.map((c) => <option key={c} value={c}>{c}</option>)}
+                    {sections.some((sec) => sec.category === null) && <option value={NO_CATEGORY}>Senza categoria</option>}
+                  </select>
+                </>
+              )}
+              {sourceList.length > 1 && (
+                <>
+                  <label htmlFor="source-filter" className="sr-only">Fonte</label>
+                  <select
+                    id="source-filter"
+                    className="input list-filter"
+                    value={chosen?.id ?? ''}
+                    onChange={(e) => {
+                      if (e.target.value) selectSource(e.target.value);
+                      // "Tutte le fonti": si resta nella categoria in cui si era
+                      else if (shownCategory) selectCategory(shownCategory);
+                      else selectSource(null);
+                    }}
+                  >
+                    <option value="">{shownCategory ? `Tutte le fonti (${inCategory.length})` : 'Tutte le fonti'}</option>
+                    {inCategory.map((x) => <option key={x.id} value={x.id}>{sourceKindMark(x)}{x.name}</option>)}
+                  </select>
+                </>
+              )}
+              {hasFilters && (
+                <button type="button" className="btn btn-ghost list-filter-reset" onClick={resetFilters} title="Mostra tutti gli aggiornamenti di tutte le fonti">
+                  <FilterX size={15} aria-hidden="true" /> <span>Azzera filtri</span>
+                </button>
+              )}
+            </div>
+          );
+        })()}
         <div className="flex-1" />
         <button
           type="button"
@@ -1367,10 +2149,9 @@ export default function UpdatesPage() {
             <SlidersHorizontal size={16} aria-hidden="true" />
           </button>
           {layoutMenuOpen && (
-            <div className="menu right-0 mt-2" role="menu" style={{ minWidth: 250 }}>
+            <div className="menu menu-sheet right-0 mt-2" role="menu" style={{ minWidth: 250 }}>
               {([
                 ['sidebarOpen', 'Mostra la colonna Fonti'],
-                ['sidebarSticky', 'Fonti ferme durante lo scorrimento'],
                 ['wrapSourceNames', 'Nomi delle fonti completi'],
                 ['fullWidth', 'Usa tutta la larghezza'],
                 ['wrapTitles', 'Titoli completi su più righe'],
@@ -1401,12 +2182,20 @@ export default function UpdatesPage() {
             </div>
           )}
         </div>
-        <button type="button" className="btn btn-secondary" onClick={readAll} aria-label="Segna tutto come letto">
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={readAll}
+          disabled={!!searchQ}
+          aria-label="Segna tutto come letto"
+          title={searchQ ? 'Non disponibile durante la ricerca' : undefined}
+        >
           <CheckCheck size={15} aria-hidden="true" /> <span className="hidden sm:inline">Segna tutto letto</span>
         </button>
         <button type="button" className="btn btn-primary" onClick={openWizard}>
           <Plus size={15} aria-hidden="true" /> Fonte
         </button>
+      </div>
       </div>
 
       {/* Su telefono, con le Fonti aperte: schermo diviso Fonti / aggiornamenti (vedi .updates-split) */}
@@ -1422,8 +2211,8 @@ export default function UpdatesPage() {
         {layout.sidebarOpen && (<>
         <div
           ref={sourcesPaneRef}
-          className={`sources-pane w-full md:w-[var(--sources-w)] md:shrink-0 flex items-stretch ${layout.sidebarSticky ? 'md:sticky' : ''}`}
-          style={{ top: 'calc(var(--header-h) + 12px)', '--sources-w': `${layout.sidebarWidth}px` } as React.CSSProperties}
+          className="sources-pane w-full md:w-[var(--sources-w)] md:shrink-0 flex items-stretch md:sticky"
+          style={{ top: 'calc(var(--header-h) + var(--bar-h) + 12px)', '--sources-w': `${layout.sidebarWidth}px` } as React.CSSProperties}
         >
         <div className="flex-1 min-w-0">
         <nav aria-label="Fonti" className="card overflow-hidden">
@@ -1442,7 +2231,7 @@ export default function UpdatesPage() {
                 <ArrowUpDown size={14} aria-hidden="true" />
               </button>
               {sortMenuOpen && (
-                <div className="menu right-0 mt-2" role="menu" style={{ minWidth: 230 }}>
+                <div className="menu menu-sheet right-0 mt-2" role="menu" style={{ minWidth: 230 }}>
                   <div className="px-2.5 py-1.5 text-xs text-fg-faint">Ordina le fonti</div>
                   {SORTS.map((o) => (
                     <button
@@ -1506,7 +2295,7 @@ export default function UpdatesPage() {
           </div>
           <ul
             ref={sourceListRef}
-            className={`source-list py-1 overflow-y-auto ${layout.sidebarHeight == null ? `max-h-[40vh] ${layout.sidebarSticky ? 'md:max-h-[calc(100vh-200px)]' : 'md:max-h-none'}` : ''}`}
+            className={`source-list py-1 overflow-y-auto md:max-h-[calc(100vh-200px-var(--bar-h))] ${layout.sidebarHeight == null ? 'max-h-[40vh]' : ''}`}
             style={{ listStyle: 'none', height: layout.sidebarHeight ?? undefined }}
           >
             <li>
@@ -1552,11 +2341,24 @@ export default function UpdatesPage() {
                       >
                         <Folder size={14} className="shrink-0 text-fg-faint" aria-hidden="true" />
                         <span className="bookmark-title text-xs font-semibold uppercase tracking-wider">{sec.category ?? 'Senza categoria'}</span>
+                        {sec.category && hiddenCats.has(sec.category) && (
+                          <EyeOff size={12} className="shrink-0 text-fg-faint" aria-label="Esclusa da Tutte le fonti" />
+                        )}
                         <span className="text-xs text-fg-faint tabular-nums shrink-0 normal-case">{sec.count} {sec.count === 1 ? 'fonte' : 'fonti'}</span>
                         {sec.unread > 0 && <span className="badge badge-soft">{sec.unread}</span>}
                       </button>
                       {sec.category && (
                         <span className="row-actions">
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-sm"
+                            onClick={() => toggleHiddenFromAll(sec.category!)}
+                            aria-pressed={hiddenCats.has(sec.category)}
+                            aria-label={hiddenCats.has(sec.category) ? `Mostra ${sec.category} in Tutte le fonti` : `Escludi ${sec.category} da Tutte le fonti`}
+                            title={hiddenCats.has(sec.category) ? 'Mostra in Tutte le fonti' : 'Escludi da Tutte le fonti (resta visibile qui)'}
+                          >
+                            {hiddenCats.has(sec.category) ? <Eye size={13} aria-hidden="true" /> : <EyeOff size={13} aria-hidden="true" />}
+                          </button>
                           <button type="button" className="icon-btn icon-btn-sm" onClick={() => renameCategory(sec.category!)} aria-label={`Rinomina ${sec.category}`} title="Rinomina">
                             <Pencil size={13} aria-hidden="true" />
                           </button>
@@ -1623,6 +2425,52 @@ export default function UpdatesPage() {
 
         {/* ── Timeline ───────────────────────────────────────────────────── */}
         <section className="timeline-pane flex-1 min-w-0 w-full" aria-label="Elementi">
+          <div className="card source-search item-search mb-4" role="search">
+            <Search size={15} className="text-fg-faint shrink-0" aria-hidden="true" />
+            <label htmlFor="item-search" className="sr-only">Cerca {searchScope}</label>
+            <input
+              ref={itemSearchRef}
+              id="item-search"
+              type="search"
+              name="item-search"
+              autoComplete="off"
+              spellCheck={false}
+              enterKeyHint="search"
+              placeholder={`Cerca una frase ${searchScope}, "tra virgolette" se esatta…  ( f )`}
+              value={itemQuery}
+              onChange={(e) => setItemQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') { setItemQuery(''); setSearchQ(''); e.currentTarget.blur(); }
+                // Invio cerca subito, senza aspettare
+                if (e.key === 'Enter') { setSearchQ(itemQuery.trim()); e.currentTarget.blur(); }
+              }}
+            />
+            {itemQuery && (
+              <button type="button" className="icon-btn icon-btn-sm" onClick={() => { setItemQuery(''); setSearchQ(''); itemSearchRef.current?.focus(); }} aria-label="Cancella ricerca">
+                <X size={13} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <SearchChips active={activeTag?.id ?? null} onPick={openChip} />
+          {activeTag && !loading && (
+            <p className="text-xs text-fg-muted mx-1 -mt-1 mb-3" role="status">
+              {total === 0 ? 'Nessun articolo' : total === 1 ? '1 articolo' : `${total} articoli`} con «{activeTag.name}» o col tag #{activeTag.name} {searchScope === 'in tutti gli aggiornamenti' ? 'in tutte le fonti' : searchScope}
+              {onlyUnread && ' (solo non letti)'}
+              {searchConcepts.length > 0 && (
+                <span className="block mt-0.5" translate="no">Cercato: {searchConcepts.map((c) => c.join(' / ')).join(' + ')}</span>
+              )}
+            </p>
+          )}
+          {searchQ && !activeTag && !loading && (
+            <p className="text-xs text-fg-muted mx-1 -mt-2 mb-3" role="status">
+              {total === 0 ? 'Nessun risultato' : total === 1 ? '1 risultato' : `${total} risultati`} per «{searchQ}» {searchScope === 'in tutti gli aggiornamenti' ? 'in tutte le fonti' : searchScope}
+              {onlyUnread && ' (solo non letti)'}
+              {searchPartial && total > 0 && ' · nessuno contiene tutte le parole: ecco quelli che ne hanno la maggior parte'}
+              {searchConcepts.length > 0 && (
+                <span className="block mt-0.5" translate="no">Cercato: {searchConcepts.map((c) => c.join(' / ')).join(' + ')}</span>
+              )}
+            </p>
+          )}
           {domainMoves.map((m) => (
             <div key={m.id} className="card flex flex-wrap items-center gap-3 px-4 py-3 mb-4" role="status" style={{ borderColor: 'var(--warning)' }}>
               <ArrowRightLeft size={16} className="shrink-0" style={{ color: 'var(--warning)' }} aria-hidden="true" />
@@ -1670,10 +2518,28 @@ export default function UpdatesPage() {
                 <p className="text-xs text-fg-muted mt-0.5">
                   {(() => {
                     const list = sourceList.filter((x) => (x.category ?? NO_CATEGORY) === activeCategory);
-                    return `${list.length} ${list.length === 1 ? 'fonte' : 'fonti'}: ${list.map((x) => x.name).join(' · ')}`;
+                    // Solo il numero: i nomi sono già nella colonna Fonti
+                    return `${list.length} ${list.length === 1 ? 'fonte' : 'fonti'}`;
                   })()}
                 </p>
+                {hiddenCats.has(activeCategory) && (
+                  <p className="text-xs text-fg-muted mt-1 flex items-center gap-1.5">
+                    <EyeOff size={12} aria-hidden="true" /> Esclusa da Tutte le fonti: i suoi aggiornamenti si vedono solo qui
+                  </p>
+                )}
               </div>
+              {activeCategory !== NO_CATEGORY && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => toggleHiddenFromAll(activeCategory)}
+                  aria-pressed={hiddenCats.has(activeCategory)}
+                  aria-label={hiddenCats.has(activeCategory) ? 'Mostra in Tutte le fonti' : 'Escludi da Tutte le fonti'}
+                  title={hiddenCats.has(activeCategory) ? 'Mostra in Tutte le fonti' : 'Escludi da Tutte le fonti (resta visibile qui)'}
+                >
+                  {hiddenCats.has(activeCategory) ? <Eye size={16} aria-hidden="true" /> : <EyeOff size={16} aria-hidden="true" />}
+                </button>
+              )}
               {activeCategory !== NO_CATEGORY && (
                 <button type="button" className="icon-btn" onClick={() => renameCategory(activeCategory)} aria-label="Rinomina categoria" title="Rinomina">
                   <Pencil size={16} aria-hidden="true" />
@@ -1687,7 +2553,8 @@ export default function UpdatesPage() {
                 <SiteIcon site={currentGroup.site} /> {currentGroup.site}
               </h2>
               <p className="text-xs text-fg-muted mt-0.5">
-                {currentGroup.sources.length} fonti: {currentGroup.sources.map((x) => x.name).join(' · ')}
+                {/* I nomi solo se sono pochi: oltre, basta il numero (sono nella colonna Fonti) */}
+                {currentGroup.sources.length} fonti{currentGroup.sources.length <= 4 && `: ${currentGroup.sources.map((x) => x.name).join(' · ')}`}
               </p>
             </div>
           )}
@@ -1695,10 +2562,15 @@ export default function UpdatesPage() {
             <div className="card flex items-center gap-3 flex-wrap px-4 py-3 mb-4">
               {/* Su schermi stretti i comandi vanno sotto invece di schiacciare il nome */}
               <div className="min-w-0 flex-1" style={{ flexBasis: 220 }}>
-                <h2 className="font-semibold text-fg-strong truncate">{current.name}</h2>
+                <h2 className="font-semibold text-fg-strong flex items-center gap-2 min-w-0"><span className="truncate">{current.name}</span><SourceKindIcon source={current} size={14} /></h2>
                 <p className="text-xs text-fg-muted">
                   {modeLabel(current.mode)} · ultimo controllo {relative(current.lastCheckedAt)} · ogni {every(current.currentIntervalMinutes)}
                   {current.filter && <> · filtro <code className="chip">{current.filter}</code></>}
+                  {(currentCredential || current.status === 'ERROR') && (
+                    <> · <Link href={`/access?domain=${encodeURIComponent(currentCredential?.domain ?? currentSite)}`} className="text-accent-text hover:underline">
+                      {currentCredential ? 'Aggiorna cookie' : 'Aggiungi accesso'}
+                    </Link></>
+                  )}
                 </p>
                 {current.status === 'ERROR' && (
                   <p className="text-xs mt-1" style={{ color: 'var(--danger)' }}>
@@ -1722,6 +2594,7 @@ export default function UpdatesPage() {
                 <a href={current.url} target="_blank" rel="noopener noreferrer" className="icon-btn" aria-label="Apri la pagina" title="Apri la pagina">
                   <ExternalLink size={16} aria-hidden="true" />
                 </a>
+                <ProxyOpenButton url={current.url} size={16} />
                 {viewerAvailable && (
                   <a href={viewerSourceHref(current.id, pageHref())} className="icon-btn" aria-label="Apri la pagina nel viewer remoto" title="Apri nel viewer remoto">
                     <MonitorSmartphone size={16} aria-hidden="true" />
@@ -1752,18 +2625,62 @@ export default function UpdatesPage() {
             </div>
           )}
 
-          {grouped.map(({ day, groups: dayGroups }) => (
-            <section key={day} className="mb-5" aria-label={day}>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-faint mx-1 mb-2">{day}</h3>
-              <ul className="card overflow-hidden timeline-list" style={{ listStyle: 'none' }}>
-                {dayGroups.map((g) => renderGroup(g, day))}
-              </ul>
-            </section>
-          ))}
+          {shownDays.map(({ day, groups: dayGroups }, di) => {
+            // Giorno lungo (di solito "Oggi"): righe a pagine, in un riquadro che scorre da solo.
+            // L'ultimo giorno caricato può continuare nelle pagine non ancora scaricate.
+            const more = di === grouped.length - 1 && items.length < total;
+            const pages = Math.ceil(dayGroups.length / DAY_PAGE_SIZE);
+            const paged = !continuous && (pages > 1 || (more && dayGroups.length >= DAY_PAGE_SIZE));
+            const cur = dayPageOf(day, dayGroups.length);
+            const shown = paged ? dayGroups.slice(cur * DAY_PAGE_SIZE, (cur + 1) * DAY_PAGE_SIZE) : dayGroups;
+            const from = cur * DAY_PAGE_SIZE + 1;
+            return (
+              <section key={day} className="mb-5" aria-label={day} data-day={day}>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-faint mx-1 mb-2 flex items-center gap-2">
+                  <span className="flex-1">{day}</span>
+                  {paged && <span className="normal-case tracking-normal font-normal tabular-nums">{dayGroups.length}{more ? '+' : ''} righe</span>}
+                </h3>
+                <ul className={`card overflow-hidden timeline-list ${paged ? 'day-scroll' : ''}`} style={{ listStyle: 'none' }}>
+                  {shown.map((g) => renderGroup(g, day))}
+                </ul>
+                {paged && (
+                  <nav className="day-pager" aria-label={`Pagine di ${day}`}>
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={cur === 0} onClick={() => goDayPage(day, cur - 1)} aria-label="Pagina precedente">
+                      ‹<span className="hide-mobile"> Precedenti</span>
+                    </button>
+                    <span className="day-pager-info text-xs text-fg-muted tabular-nums">
+                      <span className="hide-mobile">{from}–{from + shown.length - 1} di {dayGroups.length}{more ? '+' : ''} · </span>
+                      pagina {cur + 1} di {pages}{more ? '+' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      aria-label="Pagina successiva"
+                      disabled={loading || (cur >= pages - 1 && !more)}
+                      onClick={() => {
+                        if (cur < pages - 1) { goDayPage(day, cur + 1); return; }
+                        // Ultima pagina caricata: si scarica il resto. Se la pagina non è piena resta
+                        // quella (si completa sotto), altrimenti le sue righe mancanti verrebbero saltate
+                        loadItems(page + 1);
+                        if (shown.length >= DAY_PAGE_SIZE) goDayPage(day, cur + 1);
+                      }}
+                    >
+                      <span className="hide-mobile">Successivi </span>›
+                    </button>
+                  </nav>
+                )}
+              </section>
+            );
+          })}
 
           {!loading && items.length === 0 && (
             <div className="empty-state card">
-              {sourceList.length === 0 ? (
+              {searchQ ? (
+                <>
+                  <p className="text-fg-strong font-medium mb-1">Nessun aggiornamento corrisponde a «{searchQ}»</p>
+                  <p>{onlyUnread ? 'La ricerca è tra i non letti: prova in «Tutti».' : 'Prova con meno parole o una parola diversa.'}</p>
+                </>
+              ) : sourceList.length === 0 ? (
                 <>
                   <p className="text-fg-strong font-medium mb-1">Nessuna fonte monitorata</p>
                   <p className="mb-4">Aggiungi un sito o un feed per vedere qui i nuovi contenuti.</p>
@@ -1783,7 +2700,7 @@ export default function UpdatesPage() {
             </div>
           )}
           {!loading && items.length < total && (
-            <div className="text-center">
+            <div ref={loadMoreRef} className="text-center">
               <button type="button" className="btn btn-secondary" onClick={() => loadItems(page + 1)}>
                 Carica altri ({total - items.length})
               </button>
@@ -1808,6 +2725,39 @@ export default function UpdatesPage() {
           onClose={() => setShowNotifications(false)}
           onSourceUpdated={(updated) => setSources((prev) => prev && prev.map((x) => (x.id === updated.id ? { ...x, ...updated } : x)))}
         />
+      )}
+      {moveSaved && (
+        <Modal
+          title="Sposta il segnalibro salvato"
+          onClose={() => setMoveSaved(null)}
+          width={380}
+          footer={(
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => setMoveSaved(null)}>Annulla</button>
+              <button type="button" className="btn btn-primary" onClick={moveSavedBookmark}>Sposta</button>
+            </>
+          )}
+        >
+          <label className="block text-sm">
+            <span className="text-fg-muted">Cartella</span>
+            <select
+              className="input mt-1 w-full"
+              data-autofocus
+              value={moveSaved.folderId}
+              onChange={(e) => setMoveSaved({ ...moveSaved, folderId: e.target.value })}
+            >
+              <option value="">Senza categoria</option>
+              {(() => {
+                const byId = new Map(moveSaved.folders.map((f) => [f.id, f]));
+                const path = (f: BookmarkFolder): string => (f.parentId && byId.has(f.parentId) ? `${path(byId.get(f.parentId)!)} / ${f.name}` : f.name);
+                return moveSaved.folders
+                  .map((f) => ({ id: f.id, label: path(f) }))
+                  .sort((a, b) => a.label.localeCompare(b.label, 'it'))
+                  .map((f) => <option key={f.id} value={f.id}>{f.label}</option>);
+              })()}
+            </select>
+          </label>
+        </Modal>
       )}
       {showShortcuts && (
         <Modal title="Scorciatoie da tastiera" onClose={() => setShowShortcuts(false)} width={420}>
@@ -1845,6 +2795,7 @@ export default function UpdatesPage() {
         <ItemPreview
           key={previewItem.id}
           item={previewItem}
+          viewerBack={pageHref(previewItem.id)}
           onClose={closePreview}
           onSave={save}
           onMarkUnread={(it) => { setRead(it, false); closePreview(); }}

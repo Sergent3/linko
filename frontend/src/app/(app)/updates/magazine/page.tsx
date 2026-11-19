@@ -1,0 +1,1143 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
+import { BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileText, LayoutList, MonitorSmartphone, RefreshCw, Search, X } from 'lucide-react';
+import ItemPreview from '@/components/updates/ItemPreview';
+import SearchChips, { ItemTags } from '@/components/updates/SearchChips';
+import { ITEM_TAGGED_EVENT, ITEM_UNTAGGED_EVENT, OPEN_CHIP_EVENT, hasTextSelection, type ItemTaggedDetail, type ItemUntaggedDetail } from '@/components/updates/SelectionTagger';
+import SummaryModal from '@/components/updates/SummaryModal';
+import { useUI } from '@/components/ui/UIProvider';
+import { watchApi } from '@/lib/api';
+import { translateTexts, withEnglish } from '@/lib/translate';
+import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
+import type { ItemTag, MagazineItem, MagazineResponse, MagazineSection, MagazineTopic, WatchItem } from '@/types/api';
+
+/* Rivista degli aggiornamenti: pochi elementi per fonte, divisi per categoria. Nella rivista intera
+ * le novità più recenti per prime; nell'argomento aperto le fonti in ordine di volume (rare o grandi prima).
+ * Mostra solo i non letti: leggendo, la sezione si rinnova. */
+
+const PERIODS = [
+  { days: 1, label: 'Oggi' },
+  { days: 3, label: '3 giorni' },
+  { days: 7, label: '7 giorni' },
+] as const;
+const DAYS_KEY = 'linko_magazine_days';
+const ORDER_KEY = 'linko_magazine_order';
+type Order = 'rare' | 'busy' | 'recent';
+// Argomento aperto in ordine di tempo: più schede per fonte, così le fonti molto attive non perdono le novità
+const RECENT_PER_SOURCE = 12;
+const ORDERS: { order: Order; label: string; title: string }[] = [
+  { order: 'recent', label: 'Più recenti', title: 'Tutte le schede dalla più nuova, senza raggruppare per fonte' },
+  { order: 'rare', label: 'Fonti rare', title: 'Per fonte: prima quelle che pubblicano meno' },
+  { order: 'busy', label: 'Fonti grandi', title: 'Per fonte: prima quelle che pubblicano di più' },
+];
+const SECTION_SIZE = 9;
+// Argomento aperto da solo: tutte le sue fonti, ognuna con le sue prime schede
+const TOPIC_PER_SOURCE = 8;
+const TOPIC_SIZE = 2000;
+// Schede aggiunte da "Mostra altri" di una fonte, e tetto oltre il quale si passa alla lista
+const SOURCE_MORE = 24;
+const SOURCE_MAX = 200;
+// Vista di una fonte: articoli per pagina
+const SOURCE_PAGE = 30;
+const NO_CATEGORY = '-';
+// Ricerca nella rivista intera: più schede per fonte, così una fonte con tanti risultati riempie la sezione
+const SEARCH_PER_SOURCE = 4;
+const SEARCH_DEBOUNCE_MS = 450;
+
+/** Indirizzo della rivista con argomento e ricerca (Indietro torna alla vista precedente). */
+function magazineUrl(cat: string | null, q: string | null, tag?: ItemTag | null): string {
+  const params = new URLSearchParams();
+  if (cat !== null) params.set('cat', cat);
+  if (tag) { params.set('tag', tag.id); params.set('tagName', tag.name); }
+  else if (q) params.set('q', q);
+  const qs = params.toString();
+  return qs ? `/updates/magazine?${qs}` : '/updates/magazine';
+}
+
+/* ── Orari ───────────────────────────────────────────────────────────────────
+ * Sulla scheda: quanto tempo fa e l'ora esatta ("25 min fa · 14:32", "ieri 09:10", "lun 18:05").
+ * Nel suggerimento: pubblicazione e arrivo in Linko, che possono differire (fonti controllate di rado). */
+const fmtHour = new Intl.DateTimeFormat('it-IT', { hour: '2-digit', minute: '2-digit' });
+const fmtWeekday = new Intl.DateTimeFormat('it-IT', { weekday: 'short' });
+const fmtDay = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short' });
+const fmtFull = new Intl.DateTimeFormat('it-IT', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+
+function startOfDay(t: number): number { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
+
+/** Etichetta compatta dell'orario e grado di freschezza della scheda. */
+function when(iso: string, now: number): { label: string; fresh: 'new' | 'recent' | 'today' | 'old' } {
+  const t = new Date(iso).getTime();
+  const min = Math.max(0, Math.round((now - t) / 60_000));
+  const hour = fmtHour.format(t);
+  const today = startOfDay(now);
+  if (min < 1) return { label: 'adesso', fresh: 'new' };
+  if (min < 60) return { label: `${min} min fa · ${hour}`, fresh: 'new' };
+  if (t >= today) return { label: `${Math.floor(min / 60)} h fa · ${hour}`, fresh: min < 360 ? 'recent' : 'today' };
+  if (t >= today - 86_400_000) return { label: `ieri ${hour}`, fresh: 'old' };
+  if (t >= today - 6 * 86_400_000) return { label: `${fmtWeekday.format(t)} ${hour}`, fresh: 'old' };
+  return { label: fmtDay.format(t), fresh: 'old' };
+}
+
+function timeTitle(item: WatchItem): string {
+  const seen = `Arrivato in Linko: ${fmtFull.format(new Date(item.firstSeenAt))}`;
+  if (!item.publishedAt) return `${seen} (data di pubblicazione non indicata dal sito)`;
+  const pub = new Date(item.publishedAt).getTime();
+  const late = new Date(item.firstSeenAt).getTime() - pub;
+  return `Pubblicato: ${fmtFull.format(pub)}\n${seen}${late > 2 * 3_600_000 ? ` (trovato ${Math.round(late / 3_600_000)} h dopo)` : ''}`;
+}
+
+/** Ora corrente, rinfrescata ogni minuto: gli orari relativi restano veri a pagina aperta. */
+function useNow(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 60_000);
+    const onVisible = () => { if (!document.hidden) setNow(Date.now()); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVisible); };
+  }, []);
+  return now;
+}
+
+function siteOf(url: string): string {
+  try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; }
+}
+
+const keyOf = (category: string | null) => category ?? NO_CATEGORY;
+
+/* ── Copertine ───────────────────────────────────────────────────────────────
+ * Cercate dal server la prima volta che la scheda entra in vista, quattro alla volta:
+ * ogni ricerca scarica la pagina dell'articolo e passa dalla stessa coda dei controlli. */
+const covers = new Map<string, string | null>();
+const coverQueue: { id: string; cancelled: boolean; done: (image: string | null) => void }[] = [];
+let coverRunning = 0;
+
+function pumpCovers() {
+  // Il backend serve queste richieste su una corsia dedicata (linko-watch-user): si possono
+  // chiedere più copertine in parallelo senza restare dietro al rate limit del crawling.
+  while (coverRunning < 8 && coverQueue.length > 0) {
+    const job = coverQueue.shift()!;
+    if (job.cancelled) continue;
+    coverRunning++;
+    watchApi.itemImage(job.id)
+      .then((r) => r.image, () => null)
+      .then((image) => {
+        covers.set(job.id, image);
+        coverRunning--;
+        job.done(image);
+        pumpCovers();
+      });
+  }
+}
+
+/** Copertina della scheda: undefined = ancora da cercare, null = non c'è. */
+function useCover(item: MagazineItem): [string | null | undefined, React.RefObject<HTMLElement | null>, () => void] {
+  const ref = useRef<HTMLElement>(null);
+  const [image, setImage] = useState<string | null | undefined>(
+    covers.has(item.id) ? covers.get(item.id) : item.imageCheckedAt ? item.image ?? null : undefined,
+  );
+  useEffect(() => {
+    if (image !== undefined || !ref.current) return;
+    let job: (typeof coverQueue)[number] | null = null;
+    const io = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      io.disconnect();
+      job = { id: item.id, cancelled: false, done: setImage };
+      coverQueue.push(job);
+      pumpCovers();
+    }, { rootMargin: '200px' });
+    io.observe(ref.current);
+    return () => { io.disconnect(); if (job) job.cancelled = true; };
+  }, [image, item.id]);
+  // Immagine che non si carica (rimossa, bloccata): la scheda resta di solo testo
+  const failed = useCallback(() => { covers.set(item.id, null); setImage(null); }, [item.id]);
+  return [image, ref, failed];
+}
+
+function Favicon({ site }: { site: string }) {
+  const [failed, setFailed] = useState(false);
+  if (!site || failed) return <span className="favicon favicon-fallback" aria-hidden="true" />;
+  return (
+    <img
+      src={`https://www.google.com/s2/favicons?domain=${site}&sz=32`}
+      alt=""
+      width={16}
+      height={16}
+      loading="lazy"
+      className="favicon"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+/* ── Indice degli argomenti ─────────────────────────────────────────────────
+ * Una riga sola che scorre in orizzontale (rotella, frecce, dito), fissa in cima con la barra.
+ * Gli argomenti senza niente da leggere vanno in fondo; quello scelto resta in vista. */
+function TopicIndex({ topics, topic, onChoose, searching }: { topics: MagazineTopic[]; topic: string | null | undefined; onChoose: (key: string | null) => void; searching: boolean }) {
+  const ref = useRef<HTMLElement>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+  const ordered = useMemo(() => [...topics.filter((t) => t.total > 0), ...topics.filter((t) => t.total === 0)], [topics]);
+  const allTotal = useMemo(() => topics.reduce((n, t) => n + (t.hiddenFromAll ? 0 : t.total), 0), [topics]);
+
+  const update = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    const start = el.scrollLeft > 4;
+    const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+    setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  }, []);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    // Rotella verticale del mouse: scorre gli argomenti invece della pagina
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX) || el.scrollWidth <= el.clientWidth) return;
+      e.preventDefault();
+      el.scrollLeft += e.deltaY;
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => { ro.disconnect(); el.removeEventListener('wheel', onWheel); };
+  }, [update]);
+
+  // Argomento scelto (anche da un titolo di sezione o da Indietro): la sua pillola in vista
+  useEffect(() => {
+    const el = ref.current;
+    const pill = el?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (!el || !pill) return;
+    const left = pill.offsetLeft - el.offsetLeft;
+    if (left < el.scrollLeft + 40 || left + pill.offsetWidth > el.scrollLeft + el.clientWidth - 40) {
+      el.scrollTo({ left: left - (el.clientWidth - pill.offsetWidth) / 2, behavior: 'smooth' });
+    }
+  }, [topic, ordered]);
+
+  const page = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * ref.current.clientWidth * 0.75, behavior: 'smooth' });
+
+  return (
+    <div className="mag-index-wrap">
+      {edges.start && (
+        <button type="button" className="mag-index-arrow is-start" onClick={() => page(-1)} aria-label="Argomenti precedenti" tabIndex={-1}>
+          <ChevronLeft size={16} aria-hidden="true" />
+        </button>
+      )}
+      <nav ref={ref} className="mag-index" aria-label="Argomenti" onScroll={update}>
+        <button type="button" className="pill" aria-pressed={topic === null} onClick={() => onChoose(null)}>
+          Tutti
+          <span className="mag-pill-count">{allTotal}</span>
+        </button>
+        {ordered.map((t) => (
+          <button
+            key={keyOf(t.category)}
+            type="button"
+            className={`pill ${t.total === 0 ? 'is-quiet' : ''}`}
+            aria-pressed={topic === keyOf(t.category)}
+            onClick={() => onChoose(keyOf(t.category))}
+            title={t.total === 0 ? (searching ? 'Nessun risultato in questo argomento' : 'Niente da leggere nel periodo scelto') : `${t.total} ${searching ? (t.total === 1 ? 'risultato' : 'risultati') : 'da leggere'}${t.hiddenFromAll ? ' · escluso da «Tutti»' : ''}`}
+          >
+            {t.category ?? 'Senza categoria'}
+            {t.total > 0 && <span className="mag-pill-count">{t.total}</span>}
+          </button>
+        ))}
+      </nav>
+      {edges.end && (
+        <button type="button" className="mag-index-arrow is-end" onClick={() => page(1)} aria-label="Altri argomenti" tabIndex={-1}>
+          <ChevronRight size={16} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+interface CardProps {
+  item: MagazineItem;
+  now: number;
+  lead: boolean;
+  translation: string | undefined;
+  /** Rivista intera: apre l'argomento sulla fonte, dove si vedono tutti i suoi aggiornamenti. */
+  onMore?: () => void;
+  /** Ricerca attiva: i conteggi della fonte sono di risultati, non di non letti. */
+  searching?: boolean;
+  onOpen: (item: WatchItem) => void;
+  onRead: (item: WatchItem, isRead: boolean) => void | Promise<void>;
+  onSave: (item: WatchItem) => void;
+  onHide: (item: MagazineItem) => void;
+  onSummary: (item: WatchItem) => void;
+  onOpenTag: (tag: ItemTag) => void;
+  onUntag: (item: MagazineItem, tagId: string) => void;
+  /** Clic sul nome della fonte: tutti i suoi articoli (assente nella vista della fonte stessa). */
+  onSource?: (item: MagazineItem) => void;
+}
+
+function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead, onSave, onHide, onSummary, onOpenTag, onUntag, onSource }: CardProps) {
+  const [image, ref, imageFailed] = useCover(item);
+  // Altri non letti della stessa fonte nel periodo
+  const others = Math.max(0, item.sourceFresh - 1);
+  const time = when(item.listedAt, now);
+  const viewerAvailable = useViewerAvailable();
+  // Viewer remoto: segna letto, poi apre; la ✕ del viewer torna alla rivista com'era (argomento, ricerca)
+  const openViewer = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) { onRead(item, true); return; }
+    e.preventDefault();
+    const href = viewerItemHref(item.id, window.location.pathname + window.location.search);
+    Promise.resolve(onRead(item, true)).finally(() => { window.location.href = href; });
+  };
+  const open =(e: React.MouseEvent) => {
+    // Con Ctrl, Maiusc o tasto centrale il link apre il sito, come ogni link
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) { onRead(item, true); return; }
+    e.preventDefault();
+    // Dopo aver selezionato una parola (per taggarla) il clic non apre l'articolo
+    if (hasTextSelection()) return;
+    onOpen(item);
+  };
+  return (
+    <article ref={ref} className={`mag-card ${lead ? 'is-lead' : ''} ${item.isRead ? 'is-read' : ''}`}>
+      {/* Il riquadro c'è sempre, anche senza immagine: così la pagina non si muove mentre le copertine arrivano */}
+      <a href={item.url} className={`mag-cover ${image === null ? 'is-empty' : ''}`} onClick={open} tabIndex={-1} aria-hidden="true" target="_blank" rel="noopener noreferrer">
+        {image && <img src={image} alt="" loading="lazy" referrerPolicy="no-referrer" onError={imageFailed} />}
+        {image === null && <span className="mag-cover-name">{item.source.name}</span>}
+      </a>
+      <div className="mag-body" data-tag-item={item.id}>
+        <div className="mag-source">
+          <Favicon site={siteOf(item.url)} />
+          {onSource
+            ? <button type="button" className="mag-source-link truncate" onClick={() => onSource(item)} title={`Tutti gli articoli di ${item.source.name}`}>{item.source.name}</button>
+            : <span className="truncate">{item.source.name}</span>}
+          <span className="mag-dot" aria-hidden="true">·</span>
+          <time dateTime={item.listedAt} className={`mag-time is-${time.fresh}`} title={timeTitle(item)}>
+            {time.fresh === 'new' && <span className="mag-new-dot" aria-hidden="true" />}
+            {time.label}
+          </time>
+        </div>
+        <h3 className="mag-title">
+          <a href={item.url} onClick={open} target="_blank" rel="noopener noreferrer" draggable={false}>{item.title}</a>
+        </h3>
+        {translation && <p className="mag-title-it" lang="it">{translation}</p>}
+        {item.tags && item.tags.length > 0 && (
+          <div className="mag-tags">
+            <ItemTags itemId={item.id} tags={item.tags} onOpen={onOpenTag} onRemoved={(tagId) => onUntag(item, tagId)} />
+          </div>
+        )}
+        <div className="mag-foot">
+          <span className="mag-volume" title={`Questa fonte ha dato ${item.weekVolume} ${item.weekVolume === 1 ? 'aggiornamento' : 'aggiornamenti'} negli ultimi 7 giorni`}>
+            {item.weekVolume} in 7 giorni
+          </span>
+          <span className="mag-actions">
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => onSummary(item)} aria-label="Riassunto rapido" title="Riassunto rapido (senza aprire l’articolo)">
+              <FileText size={14} aria-hidden="true" />
+            </button>
+            {viewerAvailable && (
+              <a href={viewerItemHref(item.id, '/updates/magazine')} className="icon-btn icon-btn-sm" onClick={openViewer} aria-label="Apri nel viewer remoto" title="Apri nel viewer remoto">
+                <MonitorSmartphone size={14} aria-hidden="true" />
+              </a>
+            )}
+            <a href={item.url} className="icon-btn icon-btn-sm" target="_blank" rel="noopener noreferrer" onClick={() => onRead(item, true)} aria-label="Apri il sito" title="Apri il sito">
+              <ExternalLink size={14} aria-hidden="true" />
+            </a>
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => onSave(item)} disabled={!!item.savedBookmarkId} aria-label="Salva tra i segnalibri" title={item.savedBookmarkId ? 'Già salvato' : 'Salva tra i segnalibri'}>
+              <BookmarkPlus size={14} aria-hidden="true" />
+            </button>
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => onRead(item, !item.isRead)} aria-label={item.isRead ? 'Segna come non letto' : 'Segna come letto'} title={item.isRead ? 'Segna come non letto' : 'Segna come letto'}>
+              {item.isRead ? <Circle size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
+            </button>
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => onHide(item)} aria-label="Nascondi" title="Nascondi">
+              <EyeOff size={14} aria-hidden="true" />
+            </button>
+          </span>
+        </div>
+        {onMore && others > 0 && (
+          <button type="button" className="mag-others" onClick={onMore}>
+            <span>{searching
+              ? (others === 1 ? 'Un altro risultato di questa fonte' : `Altri ${others} risultati di questa fonte`)
+              : (others === 1 ? 'Un altro aggiornamento di questa fonte' : `Altri ${others} aggiornamenti di questa fonte`)}</span>
+            <ChevronRight size={14} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
+export default function MagazinePage() {
+  const ui = useUI();
+  const [days, setDays] = useState<number | null>(null);
+  const [sections, setSections] = useState<MagazineSection[] | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  // Argomento aperto da solo (chiave della categoria); undefined = non ancora letto dall'indirizzo
+  const [topic, setTopic] = useState<string | null | undefined>(undefined);
+  // Ricerca: testo nel campo e frase applicata (dopo una pausa nella scrittura, o con Invio)
+  const [query, setQuery] = useState('');
+  const [q, setQ] = useState<string | null>(null);
+  // Chip di ricerca aperta: q ne tiene il nome (per i testi), la richiesta usa il tag
+  const [tag, setTag] = useState<ItemTag | null>(null);
+  // Vista di una fonte (?src=…): tutti i suoi articoli, sopra la rivista che resta in memoria
+  const [srcId, setSrcId] = useState<string | null>(null);
+  const [srcItems, setSrcItems] = useState<MagazineItem[] | null>(null);
+  const [srcTotal, setSrcTotal] = useState(0);
+  const [srcPage, setSrcPage] = useState(1);
+  const [srcLoading, setSrcLoading] = useState(false);
+  // Scheda di partenza (per le cifre della fonte) e posizione da ritrovare tornando indietro
+  const srcFrom = useRef<MagazineItem | null>(null);
+  const srcBack = useRef<{ y: number; itemId: string } | null>(null);
+  const srcPushed = useRef(false);
+  const [searchInfo, setSearchInfo] = useState<MagazineResponse['search']>(undefined);
+  const searchRef = useRef<HTMLInputElement>(null);
+  // Tutti gli argomenti, per l'indice anche quando se ne guarda uno solo
+  const [topics, setTopics] = useState<MagazineTopic[]>([]);
+  // Ordine delle fonti: quelle che pubblicano meno per prime, o al contrario
+  const [order, setOrder] = useState<Order>('rare');
+  const [busy, setBusy] = useState<Set<string>>(new Set());
+  // Argomento aperto: schede aggiunte con "Mostra altri" (per fonte), fonti in caricamento o senza altro da mostrare
+  const [extras, setExtras] = useState<Record<string, MagazineItem[]>>({});
+  const [moreBusy, setMoreBusy] = useState<Set<string>>(new Set());
+  const [exhausted, setExhausted] = useState<Set<string>>(new Set());
+  // Fonte da portare in vista appena l'argomento è caricato
+  const pendingSource = useRef<string | null>(null);
+  const [preview, setPreview] = useState<WatchItem | null>(null);
+  // Finestra "Riassunto" rapido, senza aprire l'articolo
+  const [summaryFor, setSummaryFor] = useState<WatchItem | null>(null);
+  const [translations, setTranslations] = useState<Map<string, string>>(new Map());
+  const asked = useRef(new Set<string>());
+  const loadSeq = useRef(0);
+  const now = useNow();
+  // Altezza della barra fissa (periodo + argomenti): le ancore delle fonti si fermano sotto
+  const barRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const bar = barRef.current;
+    if (!bar) return;
+    const root = document.documentElement;
+    const ro = new ResizeObserver(() => root.style.setProperty('--bar-h', `${bar.offsetHeight}px`));
+    ro.observe(bar);
+    return () => { ro.disconnect(); root.style.removeProperty('--bar-h'); };
+  }, []);
+
+  // Periodo ricordato nel browser (letto dopo il montaggio: il server non lo conosce)
+  useEffect(() => {
+    let saved = 1;
+    try { saved = Number(localStorage.getItem(DAYS_KEY)) || 1; } catch { /* storage non disponibile */ }
+    try {
+      const saved = localStorage.getItem(ORDER_KEY);
+      if (saved === 'busy' || saved === 'recent') setOrder(saved);
+    } catch { /* storage non disponibile */ }
+    setDays(PERIODS.some((p) => p.days === saved) ? saved : 1);
+    // L'argomento sta nell'indirizzo (?cat=…): così Indietro torna alla rivista intera
+    let lastView: string | null = null;
+    const read = () => {
+      const params = new URLSearchParams(window.location.search);
+      const src = params.get('src');
+      params.delete('src');
+      const view = params.toString();
+      setSrcId(src);
+      // Aperta o chiusa solo la vista della fonte: la rivista sotto resta com'è
+      if (lastView === view) return;
+      lastView = view;
+      const tagId = params.get('tag');
+      const chip = tagId ? { id: tagId, name: params.get('tagName') ?? '' } : null;
+      const found = chip ? chip.name : params.get('q')?.trim() || null;
+      setSections(null);
+      setTopic(params.get('cat'));
+      setTag(chip);
+      setQ(found);
+      setQuery(chip ? '' : found ?? '');
+    };
+    read();
+    window.addEventListener('popstate', read);
+    return () => window.removeEventListener('popstate', read);
+  }, []);
+
+  function chooseTopic(key: string | null, sourceId?: string) {
+    if (key === topic) return;
+    pendingSource.current = sourceId ?? null;
+    window.history.pushState(null, '', magazineUrl(key, q, tag));
+    // Subito vuota: le schede della vista precedente non devono comparire, nemmeno per un attimo, nella nuova
+    setSections(null);
+    setTopic(key);
+    setPreview(null);
+    window.scrollTo({ top: 0 });
+  }
+
+  /** Applica la frase di ricerca (vuota = torna alla rivista dei non letti). */
+  const applySearch = useCallback((text: string, force = false) => {
+    const next = text.trim() || null;
+    // Con una chip aperta il campo vuoto non chiude la ricerca: la chiude scrivere altro o la ✕
+    if (tag && !next && !force) return;
+    if (next === q && !tag) return;
+    // La ricerca non crea un passo nella cronologia: si aggiorna l'indirizzo e basta
+    window.history.replaceState(null, '', magazineUrl(new URLSearchParams(window.location.search).get('cat'), next));
+    setSections(null);
+    setPreview(null);
+    setTag(null);
+    setQ(next);
+  }, [q, tag]);
+
+  /** Apre (o chiude) la ricerca di una chip. */
+  const pickChip = useCallback((chip: ItemTag | null) => {
+    window.history.replaceState(null, '', magazineUrl(new URLSearchParams(window.location.search).get('cat'), chip?.name ?? null, chip));
+    setSections(null);
+    setPreview(null);
+    setQuery('');
+    setTag(chip);
+    setQ(chip?.name ?? null);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  // Scrivendo: la ricerca parte da sola dopo una breve pausa
+  useEffect(() => {
+    if (topic === undefined) return;
+    const timer = setTimeout(() => applySearch(query), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query, topic, applySearch]);
+
+  // "/" porta al campo di ricerca (se non si sta già scrivendo altrove)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+      e.preventDefault();
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  function clearSearch() {
+    setQuery('');
+    applySearch('', true);
+  }
+
+  const load = useCallback(async (d: number, key: string | null, ord: Order, text: string | null, chip: ItemTag | null) => {
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    setError('');
+    try {
+      // Rivista intera: dalle novità più recenti; l'ordine per fonti vale nell'argomento aperto
+      const base = key === null
+        ? { days: d, order: 'recent' as const, limit: SECTION_SIZE, ...(text && { perSource: SEARCH_PER_SOURCE }) }
+        : { days: d, order: ord, limit: TOPIC_SIZE, perSource: ord === 'recent' ? RECENT_PER_SOURCE : TOPIC_PER_SOURCE, category: key };
+      const res = await watchApi.magazine(chip ? { ...base, tagId: chip.id } : text ? await withEnglish({ ...base, q: text }) : base);
+      if (seq !== loadSeq.current) return;
+      setSections(res.sections);
+      setSearchInfo(res.search);
+      setExtras({});
+      setExhausted(new Set());
+      setTopics(res.topics);
+    } catch (err) {
+      if (seq === loadSeq.current) setError((err as Error).message || 'Rivista non disponibile');
+    } finally {
+      if (seq === loadSeq.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (days === null || topic === undefined) return;
+    setSections(null);
+    load(days, topic, order, q, tag);
+  }, [days, topic, order, q, tag, load]);
+
+  function chooseOrder(next: Order) {
+    if (next === order) return;
+    setOrder(next);
+    setPreview(null);
+    try { localStorage.setItem(ORDER_KEY, next); } catch { /* storage non disponibile */ }
+  }
+
+  function choosePeriod(d: number) {
+    setDays(d);
+    setPreview(null);
+    try { localStorage.setItem(DAYS_KEY, String(d)); } catch { /* storage non disponibile */ }
+  }
+
+  // Titoli non in italiano: traduzione sotto l'originale, salvata sul server la prima volta
+  useEffect(() => {
+    if (!sections) return;
+    const missing = [...new Set([...sections.flatMap((s) => s.items), ...Object.values(extras).flat(), ...(srcItems ?? [])].filter((i) => !i.titleIt && i.title.trim() && !asked.current.has(i.title)).map((i) => i.title))];
+    if (missing.length === 0) return;
+    for (const t of missing) asked.current.add(t);
+    translateTexts(missing)
+      .then(({ texts, langs }) => {
+        const pairs = missing.flatMap((t, i) => {
+          const tr = texts[i]?.trim();
+          const lang = langs[i];
+          // lang può mancare (riga senza codice lingua): in quel caso vale il confronto col testo
+          return tr && !lang?.startsWith('it') && tr.toLowerCase() !== t.trim().toLowerCase() ? [{ title: t, it: tr }] : [];
+        });
+        if (pairs.length === 0) return;
+        setTranslations((prev) => { const next = new Map(prev); for (const p of pairs) next.set(p.title, p.it); return next; });
+        for (let i = 0; i < pairs.length; i += 200) watchApi.saveTitleTranslations(pairs.slice(i, i + 200)).catch(() => {});
+      })
+      // Traduttore non raggiungibile: si riprova al prossimo caricamento
+      .catch(() => { for (const t of missing) asked.current.delete(t); });
+  }, [sections, extras, srcItems]);
+
+  const patchItem = (id: string, patch: Partial<MagazineItem>) => {
+    setSections((prev) => prev && prev.map((s) => (s.items.some((i) => i.id === id) ? { ...s, items: s.items.map((i) => (i.id === id ? { ...i, ...patch } : i)) } : s)));
+    setExtras((prev) => {
+      const sid = Object.keys(prev).find((k) => prev[k].some((i) => i.id === id));
+      return sid ? { ...prev, [sid]: prev[sid].map((i) => (i.id === id ? { ...i, ...patch } : i)) } : prev;
+    });
+    setPreview((p) => (p && p.id === id ? { ...p, ...patch } : p));
+    setSrcItems((prev) => prev && (prev.some((i) => i.id === id) ? prev.map((i) => (i.id === id ? { ...i, ...patch } : i)) : prev));
+  };
+
+  async function setRead(item: WatchItem, isRead: boolean) {
+    if (item.isRead === isRead) return;
+    patchItem(item.id, { isRead });
+    try { await watchApi.updateItem(item.id, { isRead }); } catch {
+      patchItem(item.id, { isRead: !isRead });
+      ui.toast('Modifica non salvata. Riprova.', { kind: 'error' });
+    }
+  }
+
+  function openPreview(item: WatchItem) {
+    setPreview(item);
+    setRead(item, true);
+  }
+
+  async function save(item: WatchItem) {
+    try {
+      const { savedFolder, savedParent, ...updated } = await watchApi.saveItem(item.id);
+      patchItem(item.id, { savedBookmarkId: updated.savedBookmarkId, isRead: updated.isRead });
+      const where = savedFolder ? `Salvato in “${savedFolder.name}”` : 'Salvato tra i segnalibri';
+      ui.toast(savedParent ? `${where}, sotto “${savedParent.title}”` : where);
+    } catch (err) {
+      ui.toast(`Salvataggio non riuscito: ${(err as Error).message}`, { kind: 'error' });
+    }
+  }
+
+  async function hide(item: MagazineItem) {
+    const before = sections;
+    const beforeExtras = extras;
+    setSections((prev) => prev && prev.map((s) => ({ ...s, items: s.items.filter((i) => i.id !== item.id) })));
+    setExtras((prev) => (prev[item.sourceId]?.some((i) => i.id === item.id) ? { ...prev, [item.sourceId]: prev[item.sourceId].filter((i) => i.id !== item.id) } : prev));
+    if (preview?.id === item.id) setPreview(null);
+    const beforeSrc = srcItems;
+    setSrcItems((prev) => prev && prev.filter((i) => i.id !== item.id));
+    try {
+      await watchApi.updateItem(item.id, { isHidden: true });
+      ui.toast('Elemento nascosto', {
+        action: {
+          label: 'Annulla',
+          onClick: () => { watchApi.updateItem(item.id, { isHidden: false }).then(() => { setSections(before); setExtras(beforeExtras); setSrcItems(beforeSrc); }).catch(() => {}); },
+        },
+      });
+    } catch {
+      setSections(before);
+      setExtras(beforeExtras);
+      ui.toast('Modifica non salvata. Riprova.', { kind: 'error' });
+    }
+  }
+
+  /** Tutti gli articoli della fonte; Indietro (anche del browser) torna qui, alla stessa scheda. */
+  function openSource(item: MagazineItem) {
+    srcFrom.current = item;
+    srcBack.current = { y: window.scrollY, itemId: item.id };
+    const url = new URL(window.location.href);
+    url.searchParams.set('src', item.sourceId);
+    window.history.pushState(null, '', url.pathname + url.search);
+    srcPushed.current = true;
+    setPreview(null);
+    setSrcId(item.sourceId);
+  }
+
+  function closeSource() {
+    // Arrivati qui da una scheda: si torna indietro nella cronologia; da un indirizzo diretto, si toglie ?src
+    if (srcPushed.current) { window.history.back(); return; }
+    const url = new URL(window.location.href);
+    url.searchParams.delete('src');
+    window.history.replaceState(null, '', url.pathname + url.search);
+    setSrcId(null);
+  }
+
+  const loadSource = useCallback(async (id: string, page: number) => {
+    setSrcLoading(true);
+    try {
+      const res = await watchApi.items({ sourceId: id, page, limit: SOURCE_PAGE });
+      const from = srcFrom.current?.sourceId === id ? srcFrom.current : null;
+      const rows = res.data.map((i) => ({ ...i, weekVolume: from?.weekVolume ?? 0, sourceFresh: from?.sourceFresh ?? 0 }));
+      setSrcItems((prev) => (page === 1 || !prev ? rows : [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]));
+      setSrcTotal(res.meta.total);
+      setSrcPage(page);
+    } catch (err) {
+      ui.toast(`Articoli della fonte non caricati: ${(err as Error).message}`, { kind: 'error' });
+    } finally {
+      setSrcLoading(false);
+    }
+  }, [ui]);
+
+  // Entrando nella vista della fonte: da capo, in cima; uscendo: la rivista torna dov'era
+  useEffect(() => {
+    if (srcId) {
+      setSrcItems(null);
+      window.scrollTo({ top: 0 });
+      loadSource(srcId, 1);
+      return;
+    }
+    srcPushed.current = false;
+    const back = srcBack.current;
+    srcBack.current = null;
+    setSrcItems(null);
+    if (!back) return;
+    // Dopo il rendering della rivista: prima la posizione salvata, poi la scheda stessa se si è spostata
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      window.scrollTo({ top: back.y });
+      const card = document.querySelector(`[data-tag-item="${back.itemId}"]`)?.closest('.mag-card');
+      if (card) {
+        const r = card.getBoundingClientRect();
+        if (r.bottom < 0 || r.top > window.innerHeight) card.scrollIntoView({ block: 'center' });
+      }
+    }));
+  }, [srcId, loadSource]);
+
+  // Il tag tolto da una scheda arriva anche come evento (ITEM_UNTAGGED_EVENT): qui non serve altro
+  const untag = () => {};
+
+  // Tag appena messo da una selezione: compare sulla scheda; "Cerca" nel toast apre la chip
+  const patchRef = useRef(patchItem);
+  patchRef.current = patchItem;
+  const tagsOf = useRef(new Map<string, ItemTag[]>());
+  tagsOf.current = new Map([...(sections ?? []).flatMap((x) => x.items), ...Object.values(extras).flat(), ...(srcItems ?? [])].map((i) => [i.id, i.tags ?? []]));
+  useEffect(() => {
+    const tagged = (e: Event) => {
+      const { itemId, tag: t } = (e as CustomEvent<ItemTaggedDetail>).detail;
+      const have = tagsOf.current.get(itemId);
+      if (have && !have.some((x) => x.id === t.id)) patchRef.current(itemId, { tags: [...have, t] });
+    };
+    const open = (e: Event) => pickChip((e as CustomEvent<ItemTag>).detail);
+    const untagged = (e: Event) => {
+      const { itemId, tagId } = (e as CustomEvent<ItemUntaggedDetail>).detail;
+      const have = tagsOf.current.get(itemId);
+      if (have?.some((x) => x.id === tagId)) patchRef.current(itemId, { tags: have.filter((x) => x.id !== tagId) });
+    };
+    window.addEventListener(ITEM_TAGGED_EVENT, tagged);
+    window.addEventListener(ITEM_UNTAGGED_EVENT, untagged);
+    window.addEventListener(OPEN_CHIP_EVENT, open);
+    return () => {
+      window.removeEventListener(ITEM_TAGGED_EVENT, tagged);
+      window.removeEventListener(ITEM_UNTAGGED_EVENT, untagged);
+      window.removeEventListener(OPEN_CHIP_EVENT, open);
+    };
+  }, [pickChip]);
+
+  // Inizio del periodo, allineato a quello del server (ultime N×24 ore)
+  const since = Date.now() - (days ?? 1) * 86_400_000;
+
+  /** Ricarica una sola sezione; se non ha più nulla da leggere, sparisce. */
+  async function reloadSection(category: string | null) {
+    if (days === null) return;
+    const key = keyOf(category);
+    const alone = topic === key;
+    setBusy((prev) => new Set(prev).add(key));
+    try {
+      const base = alone
+        ? { days, order, limit: TOPIC_SIZE, perSource: order === 'recent' ? RECENT_PER_SOURCE : TOPIC_PER_SOURCE, category: key }
+        : { days, order: 'recent' as const, limit: SECTION_SIZE, category: key, ...(q && { perSource: SEARCH_PER_SOURCE }) };
+      const res = await watchApi.magazine(tag ? { ...base, tagId: tag.id } : q ? await withEnglish({ ...base, q }) : base);
+      setTopics(res.topics);
+      const fresh = res.sections.find((s) => s.category === category);
+      setSections((prev) => prev && prev.flatMap((s) => (s.category === category ? (fresh ? [fresh] : []) : [s])));
+      if (alone) { setExtras({}); setExhausted(new Set()); }
+    } catch (err) {
+      ui.toast(`Sezione non aggiornata: ${(err as Error).message}`, { kind: 'error' });
+    } finally {
+      setBusy((prev) => { const next = new Set(prev); next.delete(key); return next; });
+    }
+  }
+
+  /** Segna lette le schede in vista e mostra le successive della sezione. */
+  async function nextBatch(section: MagazineSection) {
+    const all = topic === keyOf(section.category) ? [...section.items, ...Object.values(extras).flat()] : section.items;
+    const unread = all.filter((i) => !i.isRead);
+    const key = keyOf(section.category);
+    setBusy((prev) => new Set(prev).add(key));
+    try {
+      // A gruppi: in un argomento aperto le schede possono essere centinaia
+      for (let i = 0; i < unread.length; i += 20) await Promise.all(unread.slice(i, i + 20).map((it) => watchApi.updateItem(it.id, { isRead: true })));
+    } catch {
+      ui.toast('Non tutte le schede sono state segnate. Riprova.', { kind: 'error' });
+    }
+    if (preview && all.some((i) => i.id === preview.id)) setPreview(null);
+    await reloadSection(section.category);
+  }
+
+  /** Argomento aperto: altre schede della fonte, dopo quelle già in pagina. */
+  async function loadMore(sourceId: string, group: MagazineItem[]) {
+    setMoreBusy((prev) => new Set(prev).add(sourceId));
+    try {
+      const limit = Math.min(SOURCE_MAX, group.length + SOURCE_MORE);
+      const res = await watchApi.items(tag ? { sourceId, tagId: tag.id, limit } : q ? await withEnglish({ sourceId, q, limit }) : { sourceId, unread: true, limit });
+      const have = new Set(group.map((i) => i.id));
+      const first = group[0];
+      const added = res.data
+        .filter((i) => !have.has(i.id) && new Date(i.listedAt).getTime() >= since)
+        .slice(0, SOURCE_MORE)
+        .map((i) => ({ ...i, weekVolume: first.weekVolume, sourceFresh: first.sourceFresh }));
+      if (added.length === 0) setExhausted((prev) => new Set(prev).add(sourceId));
+      else setExtras((prev) => ({ ...prev, [sourceId]: [...(prev[sourceId] ?? []), ...added] }));
+    } catch (err) {
+      ui.toast(`Aggiornamenti non caricati: ${(err as Error).message}`, { kind: 'error' });
+    } finally {
+      setMoreBusy((prev) => { const next = new Set(prev); next.delete(sourceId); return next; });
+    }
+  }
+
+  // Argomento aperto: schede raggruppate per fonte (le fonti che pubblicano meno per prime,
+  // come arrivano dal server), dentro la fonte dalla più recente
+  const groups = useMemo(() => {
+    if (!topic || !sections || order === 'recent') return [];
+    const map = new Map<string, MagazineItem[]>();
+    for (const item of sections.filter((s) => keyOf(s.category) === topic).flatMap((s) => s.items)) {
+      const list = map.get(item.sourceId);
+      if (list) list.push(item); else map.set(item.sourceId, [item]);
+    }
+    return [...map].map(([sourceId, items]) => ({
+      sourceId,
+      items: [...items.sort((a, b) => new Date(b.listedAt).getTime() - new Date(a.listedAt).getTime()), ...(extras[sourceId] ?? [])],
+    }));
+  }, [topic, sections, extras, order]);
+
+  // Arrivando da "Altri N aggiornamenti di questa fonte": la fonte va in vista
+  useEffect(() => {
+    const id = pendingSource.current;
+    if (!id || groups.length === 0) return;
+    pendingSource.current = null;
+    const el = document.getElementById(`fonte-${id}`);
+    const main = el?.closest('.mag');
+    if (!el || !main) return;
+    el.scrollIntoView({ block: 'start' });
+    // I titoli tradotti arrivano dopo e allungano le schede sopra: per qualche secondo la fonte
+    // viene riportata in vista, finché non si tocca la pagina
+    const ro = new ResizeObserver(() => el.scrollIntoView({ block: 'start' }));
+    const stop = () => {
+      ro.disconnect();
+      clearTimeout(timer);
+      for (const ev of ['wheel', 'touchstart', 'keydown', 'mousedown'] as const) window.removeEventListener(ev, stop);
+    };
+    const timer = setTimeout(stop, 5000);
+    for (const ev of ['wheel', 'touchstart', 'keydown', 'mousedown'] as const) window.addEventListener(ev, stop, { passive: true });
+    ro.observe(main);
+    return stop;
+  }, [groups]);
+
+  const shown = sections ?? [];
+  const cards = shown.reduce((n, s) => n + s.items.length, 0);
+  const results = shown.reduce((n, s) => n + s.total, 0);
+  // Parole dei conteggi: con la ricerca sono risultati, non elementi da leggere
+  const countWord = q ? 'risultati' : 'da leggere';
+  // Ricerca da passare alla lista: la frase o la chip
+  const listSearch = tag ? `tag=${encodeURIComponent(tag.id)}&tagName=${encodeURIComponent(tag.name)}` : `q=${encodeURIComponent(q ?? '')}`;
+
+  return (
+    <div className={preview ? 'has-preview' : undefined}>
+      <div className="updates-bar mag-sticky" ref={barRef}>
+        <div className="toolbar mag-bar">
+          <h1 className="page-title mr-2">Rivista</h1>
+          {/* Nella vista di una fonte periodo, ricerca e ordine non valgono */}
+          {!srcId && (<>
+          <div className="tabs" role="tablist" aria-label="Periodo">
+            {PERIODS.map((p) => (
+              <button key={p.days} type="button" role="tab" className="tab" aria-selected={days === p.days} onClick={() => choosePeriod(p.days)}>{p.label}</button>
+            ))}
+          </div>
+          <div className="mag-search" role="search">
+            <Search size={15} aria-hidden="true" className="mag-search-icon" />
+            <label htmlFor="mag-search" className="sr-only">Cerca negli aggiornamenti</label>
+            <input
+              ref={searchRef}
+              id="mag-search"
+              type="search"
+              className="input mag-search-input"
+              placeholder="Cerca…  ( / )"
+              value={query}
+              autoComplete="off"
+              enterKeyHint="search"
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') applySearch(query);
+                if (e.key === 'Escape') { if (query) clearSearch(); else e.currentTarget.blur(); }
+              }}
+            />
+            {query && (
+              <button type="button" className="mag-search-clear" onClick={clearSearch} aria-label="Cancella la ricerca" title="Cancella la ricerca">
+                <X size={14} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          {topic && (
+            <div className="tabs mag-order" role="tablist" aria-label="Ordine delle schede">
+              {ORDERS.map((o) => (
+                <button key={o.order} type="button" role="tab" className="tab" aria-selected={order === o.order} onClick={() => chooseOrder(o.order)} title={o.title}>
+                  {o.order === 'recent' ? <Clock size={13} aria-hidden="true" /> : o.order === 'rare' ? <ArrowUpNarrowWide size={13} aria-hidden="true" /> : <ArrowDownWideNarrow size={13} aria-hidden="true" />}
+                  <span>{o.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          </>)}
+          <span className="flex-1" />
+          <button type="button" className="icon-btn" onClick={() => days !== null && topic !== undefined && load(days, topic, order, q, tag)} disabled={loading} aria-label="Aggiorna la rivista" title="Aggiorna la rivista">
+            <RefreshCw size={16} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
+          </button>
+          <Link href="/updates" className="btn btn-secondary btn-sm" aria-label="Lista degli aggiornamenti" title="Lista degli aggiornamenti">
+            <LayoutList size={14} aria-hidden="true" />
+            <span className="hidden sm:inline">Lista</span>
+          </Link>
+        </div>
+        {!srcId && <SearchChips active={tag?.id ?? null} onPick={pickChip} />}
+        {!srcId && topics.length > 1 && <TopicIndex topics={topics} topic={topic} onChoose={chooseTopic} searching={!!q} />}
+      </div>
+
+      <main className="mag">
+        {srcId ? (
+          <section className="mag-section mag-source-view" aria-busy={srcLoading}>
+            <header className="mag-section-head">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={closeSource} title="Torna alla rivista, dov’eri">
+                <ChevronLeft size={14} aria-hidden="true" /> Indietro
+              </button>
+              {srcItems && srcItems[0] && <Favicon site={siteOf(srcItems[0].url)} />}
+              <h2 className="truncate">{srcItems?.[0]?.source.name ?? srcFrom.current?.source.name ?? 'Fonte'}</h2>
+              <span className="mag-count">
+                {srcItems ? `${srcTotal} ${srcTotal === 1 ? 'articolo' : 'articoli'}` : ''}
+                {srcFrom.current?.sourceId === srcId && ` · ${srcFrom.current.weekVolume} in 7 giorni`}
+              </span>
+              <span className="flex-1" />
+              <Link href={`/updates?source=${encodeURIComponent(srcId)}`} className="btn btn-ghost btn-sm" title="Apri la fonte nella lista">Lista</Link>
+            </header>
+            {srcItems === null ? (
+              <div className="mag-grid" aria-label="Caricamento">
+                {Array.from({ length: 6 }, (_, i) => <div key={i} className="mag-card mag-skeleton" />)}
+              </div>
+            ) : srcItems.length === 0 ? (
+              <div className="mag-empty"><p>Questa fonte non ha articoli.</p></div>
+            ) : (
+              <div className="mag-grid">
+                {srcItems.map((item) => (
+                  <Card
+                    key={item.id}
+                    item={item}
+                    now={now}
+                    lead={false}
+                    translation={item.titleIt ?? translations.get(item.title)}
+                    onOpen={openPreview}
+                    onRead={setRead}
+                    onSave={save}
+                    onHide={hide}
+                    onSummary={setSummaryFor}
+                    onOpenTag={(t) => { srcBack.current = null; setSrcId(null); pickChip(t); }}
+                    onUntag={untag}
+                  />
+                ))}
+              </div>
+            )}
+            {srcItems && srcItems.length < srcTotal && (
+              <div className="mag-more">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => loadSource(srcId, srcPage + 1)} disabled={srcLoading}>
+                  {srcLoading ? 'Carico…' : `Mostra altri ${Math.min(SOURCE_PAGE, srcTotal - srcItems.length)} (ne restano ${srcTotal - srcItems.length})`}
+                </button>
+              </div>
+            )}
+          </section>
+        ) : (<>
+        {error && (
+          <div className="mag-empty" role="alert">
+            <p>{error}</p>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => days !== null && topic !== undefined && load(days, topic, order, q, tag)}>Riprova</button>
+          </div>
+        )}
+        {!error && sections === null && (
+          <div className="mag-grid" aria-busy="true" aria-label="Caricamento">
+            {Array.from({ length: 6 }, (_, i) => <div key={i} className="mag-card mag-skeleton" />)}
+          </div>
+        )}
+        {!error && q && sections !== null && cards > 0 && (
+          <div className="mag-search-summary" role="status">
+            <span>
+              <strong>{results}</strong> {results === 1 ? 'risultato' : 'risultati'} per {tag ? <>«{q}» o col tag #{tag.name}</> : <>«{q}»</>}
+              {topic ? ' in questo argomento' : ''} · {PERIODS.find((p) => p.days === days)?.label.toLowerCase()}, letti compresi
+            </span>
+            {searchInfo && !searchInfo.complete && <span className="text-fg-muted">Nessun titolo con tutte le parole: i più vicini</span>}
+            {searchInfo && searchInfo.concepts.length > 0 && (
+              <span className="text-fg-muted" title="Forme cercate per ciascun concetto">
+                Anche: {searchInfo.concepts.map((c) => c.slice(0, 3).join(' / ')).join(' + ')}
+              </span>
+            )}
+            <span className="flex-1" />
+            <Link href={`/updates?${listSearch}${topic ? `&category=${encodeURIComponent(topic)}` : ''}`} className="btn btn-ghost btn-sm">Cerca in tutto l’archivio</Link>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={clearSearch}><X size={14} aria-hidden="true" /> Chiudi ricerca</button>
+          </div>
+        )}
+        {!error && sections !== null && cards === 0 && (q ? (
+          <div className="mag-empty">
+            <p>Nessun risultato per «{q}» {topic ? 'in questo argomento, ' : ''}nel periodo scelto.</p>
+            <p className="text-fg-muted">Prova un periodo più lungo, parole diverse, oppure cerca in tutto l’archivio.</p>
+            <div className="flex gap-2">
+              <Link href={`/updates?${listSearch}`} className="btn btn-secondary btn-sm">Cerca in tutto l’archivio</Link>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={clearSearch}>Chiudi ricerca</button>
+            </div>
+          </div>
+        ) : (
+          <div className="mag-empty">
+            <p>{topic ? 'Niente di non letto in questo argomento, nel periodo scelto.' : 'Niente di non letto in questo periodo.'}</p>
+            <p className="text-fg-muted">Prova un periodo più lungo, oppure apri la lista completa.</p>
+          </div>
+        ))}
+        {shown.map((section) => {
+          const key = keyOf(section.category);
+          const isBusy = busy.has(key);
+          const more = section.total > section.items.length;
+          const alone = topic === key;
+          const listHref = q ? `/updates?category=${encodeURIComponent(key)}&${listSearch}` : `/updates?category=${encodeURIComponent(key)}&view=unread`;
+          if (section.items.length === 0) return null;
+          return (
+            <section key={key} className="mag-section" aria-busy={isBusy}>
+              <header className="mag-section-head">
+                <h2>
+                  {alone
+                    ? (section.category ?? 'Senza categoria')
+                    : <button type="button" className="mag-topic-link" onClick={() => chooseTopic(key)} title="Apri solo questo argomento: tutti gli aggiornamenti, fonte per fonte">{section.category ?? 'Senza categoria'}</button>}
+                </h2>
+                <span className="mag-count">
+                  {alone
+                    ? `${section.total} ${countWord} · ${section.sources} ${section.sources === 1 ? 'fonte' : 'fonti'}`
+                    : `${section.items.length} di ${section.sources} ${section.sources === 1 ? 'fonte' : 'fonti'} · ${section.total} ${countWord}`}
+                </span>
+                <span className="flex-1" />
+                {!q && (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => nextBatch(section)} disabled={isBusy} title={alone ? 'Segna lette tutte le schede in pagina' : 'Segna lette queste schede e mostra le successive'}>
+                    <CheckCheck size={14} aria-hidden="true" />
+                    <span>{alone ? 'Segna tutte lette' : more ? 'Lette, avanti' : 'Segna lette'}</span>
+                  </button>
+                )}
+                <Link href={listHref} className="btn btn-ghost btn-sm" title="Apri la categoria nella lista">Lista</Link>
+              </header>
+              {alone && order === 'recent' ? (
+                // Ordine di tempo: tutte le schede dell'argomento dalla più nuova, senza gruppi per fonte
+                <div className="mag-grid">
+                  {[...section.items].sort((a, b) => b.listedAt.localeCompare(a.listedAt)).map((item) => (
+                    <Card
+                      key={item.id}
+                      item={item}
+                      now={now}
+                      lead={false}
+                      translation={item.titleIt ?? translations.get(item.title)}
+                      searching={!!q}
+                      onOpen={openPreview}
+                      onRead={setRead}
+                      onSave={save}
+                      onHide={hide}
+                      onSummary={setSummaryFor}
+                      onOpenTag={pickChip}
+                      onUntag={untag}
+                      onSource={openSource}
+                    />
+                  ))}
+                </div>
+              ) : alone ? groups.map((g) => {
+                const first = g.items[0];
+                const left = first.sourceFresh - g.items.length;
+                const loadingMore = moreBusy.has(g.sourceId);
+                return (
+                  <div key={g.sourceId} id={`fonte-${g.sourceId}`} className="mag-group">
+                    <header className="mag-group-head">
+                      <Favicon site={siteOf(first.url)} />
+                      <h3>{first.source.name}</h3>
+                      <span className="mag-count">
+                        {first.sourceFresh} {countWord} · {first.weekVolume} in 7 giorni
+                      </span>
+                      <span className="flex-1" />
+                      <Link href={q ? `/updates?source=${g.sourceId}&${listSearch}` : `/updates?source=${g.sourceId}&view=unread`} className="btn btn-ghost btn-sm" title="Apri la fonte nella lista">Lista</Link>
+                    </header>
+                    <div className="mag-grid">
+                      {g.items.map((item) => (
+                        <Card
+                          key={item.id}
+                          item={item}
+                          now={now}
+                          lead={false}
+                          translation={item.titleIt ?? translations.get(item.title)}
+                          onOpen={openPreview}
+                          onRead={setRead}
+                          onSave={save}
+                          onHide={hide}
+                          onSummary={setSummaryFor}
+                      onOpenTag={pickChip}
+                      onUntag={untag}
+                      onSource={openSource}
+                        />
+                      ))}
+                    </div>
+                    {left > 0 && !exhausted.has(g.sourceId) && (
+                      <div className="mag-more">
+                        {g.items.length < SOURCE_MAX ? (
+                          <button type="button" className="btn btn-secondary btn-sm" onClick={() => loadMore(g.sourceId, g.items)} disabled={loadingMore}>
+                            {loadingMore ? 'Carico…' : left <= SOURCE_MORE ? `Mostra gli altri ${left}` : `Mostra altri ${SOURCE_MORE} (ne restano ${left})`}
+                          </button>
+                        ) : (
+                          <Link href={q ? `/updates?source=${g.sourceId}&${listSearch}` : `/updates?source=${g.sourceId}&view=unread`} className="btn btn-secondary btn-sm">Vedi i restanti {left} nella lista</Link>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              }) : (
+                <div className="mag-grid">
+                  {section.items.map((item, i) => (
+                    <Card
+                      key={item.id}
+                      item={item}
+                      now={now}
+                      lead={i === 0 && section.items.length >= 3}
+                      translation={item.titleIt ?? translations.get(item.title)}
+                      onMore={() => chooseTopic(key, item.sourceId)}
+                      searching={!!q}
+                      onOpen={openPreview}
+                      onRead={setRead}
+                      onSave={save}
+                      onHide={hide}
+                      onSummary={setSummaryFor}
+                      onOpenTag={pickChip}
+                      onUntag={untag}
+                      onSource={openSource}
+                    />
+                  ))}
+                </div>
+              )}
+              {!alone && more && (
+                <div className="mag-more">
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => chooseTopic(key)}>
+                    Vedi tutto l’argomento ({section.sources} {section.sources === 1 ? 'fonte' : 'fonti'}, {section.total} {q ? 'risultati' : 'aggiornamenti'})
+                  </button>
+                </div>
+              )}
+            </section>
+          );
+        })}
+        </>)}
+      </main>
+
+      {preview && (
+        <ItemPreview
+          key={preview.id}
+          item={preview}
+          onClose={() => setPreview(null)}
+          onSave={save}
+          onMarkUnread={(it) => { setRead(it, false); setPreview(null); }}
+        />
+      )}
+
+      {summaryFor && (
+        <SummaryModal
+          key={summaryFor.id}
+          item={summaryFor}
+          onClose={() => setSummaryFor(null)}
+          onOpenArticle={() => { const it = summaryFor; setSummaryFor(null); openPreview(it); }}
+        />
+      )}
+    </div>
+  );
+}

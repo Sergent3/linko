@@ -63,6 +63,7 @@ export default function CredentialForm({ site = '', testUrl, existing, onSaved, 
   }
 
   const outcome = result && verificationText(result);
+  const isCurl = /^\s*curl(\.exe)?\s/i.test(cookie);
 
   return (
     <form onSubmit={submit} className={compact ? '' : 'space-y-4'}>
@@ -86,7 +87,7 @@ export default function CredentialForm({ site = '', testUrl, existing, onSaved, 
 
       <div className="mb-4">
         <label className="field-label" htmlFor="cred-cookie">
-          Cookie di <span className="text-fg-strong" translate="no">{domain || 'questo sito'}</span>
+          Cookie o comando curl di <span className="text-fg-strong" translate="no">{domain || 'questo sito'}</span>
         </label>
         <textarea
           id="cred-cookie"
@@ -95,12 +96,17 @@ export default function CredentialForm({ site = '', testUrl, existing, onSaved, 
           rows={compact ? 3 : 4}
           autoComplete="off"
           spellCheck={false}
-          placeholder="xf_user=…; xf_session=…  (oppure cookies.txt o il JSON di Cookie-Editor)"
+          placeholder="xf_user=…; xf_session=…  (oppure il comando curl, cookies.txt o il JSON di Cookie-Editor)"
           value={cookie}
           onChange={(e) => setCookie(e.target.value)}
           required
           {...(fixedDomain && { 'data-autofocus': true })}
         />
+        <p className="field-hint">
+          {isCurl
+            ? 'Comando curl riconosciuto: cookie e User-Agent vengono estratti al salvataggio.'
+            : 'Puoi incollare anche “Copia come cURL” dagli strumenti per sviluppatori: cookie e User-Agent vengono estratti da soli.'}
+        </p>
         {existing && existing.cookieNames.length > 0 && (
           <p className="field-hint">Ora salvati: {existing.cookieNames.join(', ')}. Quelli nuovi li sostituiscono.</p>
         )}
@@ -110,9 +116,9 @@ export default function CredentialForm({ site = '', testUrl, existing, onSaved, 
             <li>Apri il sito nel browser ed entra con il tuo account.</li>
             <li>Premi <kbd>F12</kbd> (strumenti per sviluppatori) e apri la scheda <strong>Rete</strong>/<strong>Network</strong>.</li>
             <li>Ricarica la pagina e fai click sulla prima richiesta (il nome del sito).</li>
-            <li>In <strong>Intestazioni richiesta</strong>/<strong>Request Headers</strong> copia tutto il valore di <code>cookie:</code> e incollalo qui.</li>
+            <li>Tasto destro sulla richiesta → <strong>Copia</strong>/<strong>Copy</strong> → <strong>Copia come cURL</strong>/<strong>Copy as cURL</strong> e incolla qui il comando: cookie e User-Agent vengono estratti da soli.</li>
           </ol>
-          <p className="mt-2">In alternativa va bene l&apos;esportazione di un&apos;estensione come Cookie-Editor (JSON) o un file cookies.txt.</p>
+          <p className="mt-2">In alternativa va bene il valore di <code>cookie:</code> in <strong>Intestazioni richiesta</strong>/<strong>Request Headers</strong>, l&apos;esportazione di un&apos;estensione come Cookie-Editor (JSON) o un file cookies.txt.</p>
         </details>
       </div>
 
@@ -133,7 +139,7 @@ export default function CredentialForm({ site = '', testUrl, existing, onSaved, 
             Questo browser
           </button>
         </div>
-        <p className="field-hint">Se hai copiato il cookie da questo browser, premi “Questo browser”: alcuni siti accettano il cookie solo con lo stesso User-Agent.</p>
+        <p className="field-hint">Se hai copiato il cookie da questo browser, premi “Questo browser”: alcuni siti accettano il cookie solo con lo stesso User-Agent. Con il comando curl puoi lasciarlo vuoto: si usa quello del comando.</p>
       </div>
 
       <div aria-live="polite">
@@ -141,7 +147,12 @@ export default function CredentialForm({ site = '', testUrl, existing, onSaved, 
         {outcome && !outcome.ok && (
           <div className="alert-error mb-4 flex gap-2">
             <AlertTriangle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
-            <span>{outcome.text} Ricopia il cookie dopo aver fatto di nuovo login nel browser.</span>
+            <span>
+              {outcome.text}{' '}
+              {/in tempo/.test(outcome.text)
+                ? 'Il cookie è comunque salvato: riprova la verifica più tardi dalla pagina Accessi.'
+                : 'Ricopia il cookie dopo aver fatto di nuovo login nel browser.'}
+            </span>
           </div>
         )}
         {outcome && outcome.ok && (

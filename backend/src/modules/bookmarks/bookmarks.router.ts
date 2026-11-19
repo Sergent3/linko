@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as service from './bookmarks.service';
-import { createBookmarkSchema, updateBookmarkSchema, listBookmarksSchema } from './bookmarks.schema';
+import { revealFrom } from '../../lib/hidden-sections';
+import { bulkUpdateBookmarksSchema, createBookmarkSchema, updateBookmarkSchema, listBookmarksSchema, searchBookmarksSchema } from './bookmarks.schema';
 
 export const bookmarksRouter = Router();
 
@@ -8,7 +9,17 @@ export const bookmarksRouter = Router();
 bookmarksRouter.get('/', async (req, res, next) => {
   try {
     const query = listBookmarksSchema.parse(req.query);
-    res.json(await service.listBookmarks(query, req.user.id));
+    res.json(await service.listBookmarks(query, req.user.id, revealFrom(req)));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/v1/bookmarks/search?q=…&limit=… — ricerca server-side (prima di /:id)
+bookmarksRouter.get('/search', async (req, res, next) => {
+  try {
+    const query = searchBookmarksSchema.parse(req.query);
+    res.json(await service.searchBookmarks(req.user.id, query, revealFrom(req)));
   } catch (err) {
     next(err);
   }
@@ -17,7 +28,7 @@ bookmarksRouter.get('/', async (req, res, next) => {
 // GET /api/v1/bookmarks/export/html
 bookmarksRouter.get('/export/html', async (req, res, next) => {
   try {
-    const result = await service.listBookmarks({ page: 1, limit: 100000 }, req.user.id);
+    const result = await service.listBookmarks({ page: 1, limit: 100000 }, req.user.id, revealFrom(req));
     
     // Raggruppa per cartella
     const folders: Record<string, typeof result.data> = { 'Uncategorized': [] };
@@ -59,7 +70,7 @@ bookmarksRouter.get('/export/html', async (req, res, next) => {
 // GET /api/v1/bookmarks/trash
 bookmarksRouter.get('/trash', async (req, res, next) => {
   try {
-    res.json(await service.listTrashedBookmarks(req.user.id));
+    res.json(await service.listTrashedBookmarks(req.user.id, revealFrom(req)));
   } catch (err) { next(err); }
 });
 
@@ -73,7 +84,7 @@ bookmarksRouter.patch('/:id/restore', async (req, res, next) => {
 // DELETE /api/v1/bookmarks/trash  →  svuota cestino
 bookmarksRouter.delete('/trash', async (req, res, next) => {
   try {
-    await service.emptyTrash(req.user.id);
+    await service.emptyTrash(req.user.id, revealFrom(req));
     res.status(204).send();
   } catch (err) { next(err); }
 });
@@ -82,7 +93,7 @@ bookmarksRouter.delete('/trash', async (req, res, next) => {
 // GET /api/v1/bookmarks/:id
 bookmarksRouter.get('/:id', async (req, res, next) => {
   try {
-    res.json(await service.getBookmarkById(req.params.id, req.user.id));
+    res.json(await service.getBookmarkById(req.params.id, req.user.id, revealFrom(req)));
   } catch (err) {
     next(err);
   }
@@ -93,6 +104,16 @@ bookmarksRouter.post('/', async (req, res, next) => {
   try {
     const dto = createBookmarkSchema.parse(req.body);
     res.status(201).json(await service.createBookmark(dto, req.user.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/v1/bookmarks/bulk  →  stessa modifica su più segnalibri (prima di /:id)
+bookmarksRouter.patch('/bulk', async (req, res, next) => {
+  try {
+    const dto = bulkUpdateBookmarksSchema.parse(req.body);
+    res.json(await service.bulkUpdateBookmarks(dto, req.user.id));
   } catch (err) {
     next(err);
   }

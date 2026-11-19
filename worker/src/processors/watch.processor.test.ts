@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/prisma', () => ({ prisma: {} }));
+vi.mock('../watch/domain-limit', () => ({}));
 vi.mock('../config', () => ({ config: { SCRAPING_TIMEOUT_MS: 1000, WATCH_BLOCKED_IPS: [] } }));
 
-import { nextInterval, providedPage, swapHost, swapInText } from './watch.processor';
+import { nextInterval, providedPage, shortError, swapHost, swapInText } from './watch.processor';
 
 describe('nextInterval', () => {
   it('primo controllo o nessun elemento: invariato', () => {
@@ -47,5 +48,16 @@ describe('trasloco di dominio', () => {
     const guid = 'https://eurekaddl.beer/?p=3690164';
     expect(swapInText(guid, 'eurekaddl.beer', 'eurekaddl.living')).toBe('https://eurekaddl.living/?p=3690164');
     expect(swapInText('eurekaddl.living · Movies', 'eurekaddl.living', 'eurekaddl.beer')).toBe('eurekaddl.beer · Movies');
+  });
+});
+
+describe('shortError', () => {
+  it('di un errore Prisma tiene la causa in fondo, non i dati inviati', () => {
+    const msg = '\nInvalid `prisma.watchItem.createMany()` invocation:\n\n{\n  data: [' + 'x'.repeat(2000) + ']\n}\n\nUnique constraint failed on the fields: (`key`)';
+    expect(shortError(new Error(msg))).toBe('Errore del database: Unique constraint failed on the fields: (`key`)');
+  });
+  it('gli altri errori restano com\'erano, entro 500 caratteri', () => {
+    expect(shortError(new Error('Proxy connection timed out'))).toBe('Proxy connection timed out');
+    expect(shortError(new Error('a'.repeat(900)))).toHaveLength(500);
   });
 });

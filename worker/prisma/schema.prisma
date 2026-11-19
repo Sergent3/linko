@@ -36,6 +36,10 @@ model User {
   isActive     Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  // Tipi di fonte spenti negli aggiornamenti (SITE, FORUM, YOUTUBE): nascosti, ma ancora controllati
+  watchHiddenKinds String[] @default([])
+  // PIN (bcrypt) per rivelare le sezioni nascoste; null = nessun PIN impostato
+  hiddenPinHash String?
 
   bookmarks            Bookmark[]
   folders              Folder[]
@@ -49,14 +53,17 @@ model User {
   extensionTokens      ExtensionToken[]
   appNotifications     AppNotification[]
   pushSubscriptions    PushSubscription[]
+  watchCategories      WatchCategory[]
 }
 
 model RefreshToken {
   id        String    @id @default(cuid())
   tokenHash String    @unique // SHA-256(rawToken) — il raw non è mai persistito
   userId    String
+  userAgent String? // ridotto lato client, per riconoscere il dispositivo nell'elenco sessioni
   expiresAt DateTime
   revokedAt DateTime? // null = valido
+  lastUsedAt DateTime? // ultimo rinnovo dell'access token
   createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -92,6 +99,8 @@ model Bookmark {
   httpStatus  Int? // 200, 301, 404, 0=irraggiungibile
   folderId    String?
   userId      String
+  // Segnalibro "padre": la pagina (sito o fonte) da cui è stato salvato dagli aggiornamenti
+  parentId    String?
 
   // Metadata dall'import browser
   importedAt     DateTime?
@@ -115,6 +124,8 @@ model Bookmark {
 
   user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   folder       Folder?       @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  parent       Bookmark?     @relation("BookmarkFamily", fields: [parentId], references: [id], onDelete: SetNull)
+  children     Bookmark[]    @relation("BookmarkFamily")
   tags         BookmarkTag[]
   watchSources WatchSource[]
 
@@ -122,6 +133,7 @@ model Bookmark {
   @@unique([urlHash, userId])
   @@index([userId, deletedAt])
   @@index([enrichStatus])
+  @@index([parentId])
   @@index([folderId])
 }
 
@@ -131,9 +143,12 @@ model Tag {
   userId    String
   source    TagSource @default(MANUAL)
   createdAt DateTime  @default(now())
+  // Chip di ricerca negli aggiornamenti: la parola si cerca in tutti gli articoli, anche futuri
+  searchChip Boolean  @default(false)
 
-  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  bookmarks BookmarkTag[]
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookmarks  BookmarkTag[]
+  watchItems WatchItemTag[]
 
   @@unique([name, userId])
   @@index([userId])
@@ -254,6 +269,9 @@ model WatchItem {
   key             String // SHA-256 dell'URL normalizzato (o guid del feed)
   url             String
   title           String
+  titleIt         String? // traduzione italiana del titolo (dal browser), per la ricerca
+  summary         String[] @default([]) // riassunto a punti (DeepSeek), fatto su richiesta
+  summaryBrief    String? // riassunto brevissimo "di cosa tratta" (1-2 frasi), su richiesta
   publishedAt     DateTime?
   kind            WatchItemKind @default(NEW)
   matchedTerms    String[] // termini del filtro che hanno fatto scattare l'elemento
@@ -262,12 +280,33 @@ model WatchItem {
   savedBookmarkId String? // se l'utente l'ha salvato come segnalibro
   firstSeenAt     DateTime      @default(now())
   lastSeenAt      DateTime      @default(now())
+  listedAt        DateTime      @default(now()) // posizione in lista: pubblicazione o scoperta (trigger nel database)
+  image           String? // copertina (og:image), cercata solo per gli elementi mostrati nella rivista
+  imageCheckedAt  DateTime? // quando è stata cercata, anche senza trovarla
 
-  source WatchSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
-  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  source WatchSource    @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tags   WatchItemTag[]
 
   @@unique([sourceId, key])
   @@index([userId, isRead, firstSeenAt])
+  @@index([userId, firstSeenAt(sort: Desc)])
+  @@index([userId, listedAt(sort: Desc)])
+  // + indice a trigrammi per la ricerca, fatto a mano nella migrazione del backend
+  //   20261118100000_watch_item_search_trgm: Prisma non lo può descrivere qui
+}
+
+// Tag messi a mano su un aggiornamento (selezionando una parola del titolo o del testo)
+model WatchItemTag {
+  itemId    String
+  tagId     String
+  createdAt DateTime @default(now())
+
+  item WatchItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  tag  Tag       @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([itemId, tagId])
+  @@index([tagId])
 }
 
 // Registro dei controlli, per diagnostica (conservato 30 giorni)
@@ -315,6 +354,21 @@ model SiteCredential {
 }
 
 /// Notifiche dell'utente: bot Telegram, parole chiave e ora del riepilogo giornaliero
+/// Preferenze di una categoria delle fonti (il nome è quello di WatchSource.category o della cartella del segnalibro)
+model WatchCategory {
+  userId        String
+  name          String
+  // Gli aggiornamenti della categoria non compaiono in "Tutti" (restano nella categoria e nelle sue fonti)
+  hiddenFromAll Boolean  @default(false)
+  // Sezione nascosta: la categoria sparisce ovunque finché non si sblocca col PIN
+  hidden        Boolean  @default(false)
+  updatedAt     DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, name])
+}
+
 model NotificationSettings {
   id               String    @id @default(cuid())
   userId           String    @unique

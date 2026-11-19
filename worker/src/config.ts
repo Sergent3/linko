@@ -4,8 +4,25 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url(),
-  ANTHROPIC_API_KEY: z.string().optional(),
+  DEEPSEEK_API_KEY: z.string().optional(),
+  DEEPSEEK_BASE_URL: z.string().url().default('https://api.deepseek.com'),
+  DEEPSEEK_MODEL: z.string().default('deepseek-chat'),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).default(5),
+  // Controlli delle fonti in parallelo: quelli lenti (verifica anti-bot, Tor) non devono fermare gli altri
+  WATCH_CONCURRENCY: z.coerce.number().int().min(1).default(10),
+  // Controlli in parallelo sullo stesso dominio (watch/domain-limit)
+  WATCH_DOMAIN_CONCURRENCY: z.coerce.number().int().min(1).default(2),
+  // Sezione adulti (SimpCity + categoria 🔞 Adulti): corsia dedicata, così i suoi
+  // controlli non restano in fila dietro le centinaia di altre fonti sul worker principale.
+  ADULT_CATEGORY: z.string().default('🔞 Adulti'),
+  // Quali corsie gira questo processo: 'main' tutto tranne gli adulti, 'adult' solo
+  // la sezione adulti, 'all' entrambe (default: un solo container copre tutto).
+  WATCH_ROLE: z.enum(['main', 'adult', 'all']).default('all'),
+  ADULT_WATCH_CONCURRENCY: z.coerce.number().int().min(1).default(4),
+  ADULT_SCRAPING_DELAY_MS: z.coerce.number().int().min(0).default(2_000),
+  // Richieste interattive dell'utente (anteprima/copertina/verifica) in parallelo: corsia
+  // separata dal crawling, senza il rate limit globale (copertine della rivista veloci)
+  WATCH_USER_CONCURRENCY: z.coerce.number().int().min(1).default(6),
   SCRAPING_DELAY_MS: z.coerce.number().int().min(0).default(1_200),
   SCRAPING_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(10_000),
   HTTP_CHECK_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(8_000),

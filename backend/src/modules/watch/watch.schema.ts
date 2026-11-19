@@ -86,6 +86,62 @@ export const listItemsSchema = z.object({
     .enum(['true', 'false'])
     .transform((v) => v === 'true')
     .optional(),
+  // Ricerca in tutti gli aggiornamenti (titolo o indirizzo): ignora fonte, sito e categoria
+  q: z.string().trim().max(200).optional().transform((v) => v || undefined),
+  // La stessa frase tradotta in inglese dal browser (i titoli sono quasi tutti in inglese)
+  qAlt: z.string().trim().max(300).optional().transform((v) => v || undefined),
+  // false = senza sinonimi del modello (ricerca rapida mentre si scrive, es. Ctrl+K): risponde subito
+  expand: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
+  // Chip di ricerca: la parola del tag (come q) più gli articoli a cui il tag è stato messo a mano
+  tagId: z.string().cuid().optional(),
+});
+
+// Rivista: pochi elementi per fonte, le fonti che pubblicano meno per prime
+export const magazineSchema = z.object({
+  days: z.coerce.number().int().min(1).max(7).default(1),
+  // 1 nella rivista intera; di più aprendo un argomento, dove ogni fonte mostra i suoi
+  perSource: z.coerce.number().int().min(1).max(12).default(1),
+  // Schede per sezione
+  limit: z.coerce.number().int().min(1).max(2000).default(9),
+  // Fonti che pubblicano meno per prime (rare) o al contrario (busy)
+  // recent: la rivista intera, dalle novità più recenti; rare/busy: fonti che pubblicano meno/più per prime
+  order: z.enum(['rare', 'busy', 'recent']).default('rare'),
+  // Chip di ricerca, come nella lista
+  tagId: z.string().cuid().optional(),
+  // Una sola sezione ("-" = senza categoria): con un limite alto, tutte le sue fonti
+  category: categoryFilter.optional(),
+  // Ricerca: al posto dei non letti, gli elementi trovati del periodo (anche già letti)
+  q: z.string().trim().max(200).optional().transform((v) => v || undefined),
+  qAlt: z.string().trim().max(300).optional().transform((v) => v || undefined),
+});
+
+export const titleTranslationsSchema = z.object({
+  pairs: z.array(z.object({ title: z.string().min(1).max(1000), it: z.string().trim().min(1).max(1000) })).max(200),
+});
+
+export const SOURCE_TYPES = ['SITE', 'FORUM', 'YOUTUBE'] as const;
+// "FORUM" spegne i forum ovunque, "FORUM|<categoria>" solo in quella categoria
+export const hiddenKindsSchema = z.object({
+  kinds: z.array(z.string().regex(new RegExp(`^(${SOURCE_TYPES.join('|')})(\\|.{1,200})?$`, 'u'))).max(200),
+});
+
+export const summarySchema = z.object({
+  // Testo dell'anteprima già scaricata; senza, il backend la riscarica
+  html: z.string().max(2_000_000).optional(),
+  force: z.boolean().default(false),
+});
+
+// Sezioni nascoste (PIN)
+export const hiddenPinSchema = z.object({
+  pin: z.string().min(4, 'Il PIN deve avere almeno 4 caratteri').max(64),
+  currentPin: z.string().max(64).optional(),
+});
+export const hiddenUnlockSchema = z.object({ pin: z.string().min(1).max(64) });
+
+// Riassunto di un testo già estratto (es. dalla pagina viva del viewer), senza un WatchItem
+export const summarizeTextSchema = z.object({
+  title: z.string().max(500).optional(),
+  text: z.string().min(1).max(2_000_000),
 });
 
 // ── Accessi ai siti (cookie) ────────────────────────────────────────────────
@@ -125,6 +181,12 @@ export const renameCategorySchema = z.object({
   to: category,
 });
 
+// Esclude (o riammette) una categoria dalla vista "Tutti"
+export const categoryHiddenSchema = z.object({
+  name: z.string().trim().min(1).max(40),
+  hidden: z.boolean(),
+});
+
 // Cambio di dominio indicato dall'utente: vecchio e nuovo indirizzo (o solo il dominio)
 export const createDomainMoveSchema = z.object({
   from: z.string().trim().min(3).max(500),
@@ -134,7 +196,13 @@ export const createDomainMoveSchema = z.object({
 export type PreviewDto = z.infer<typeof previewSchema>;
 export type CreateSourceDto = z.infer<typeof createSourceSchema>;
 export type UpdateSourceDto = z.infer<typeof updateSourceSchema>;
+export type MagazineDto = z.infer<typeof magazineSchema>;
+export const addItemTagSchema = z.object({ word: z.string().trim().min(1).max(120) });
+export type AddItemTagDto = z.infer<typeof addItemTagSchema>;
 export type ListItemsDto = z.infer<typeof listItemsSchema>;
+export type SummaryDto = z.infer<typeof summarySchema>;
+export type SummarizeTextDto = z.infer<typeof summarizeTextSchema>;
+export type TitleTranslationsDto = z.infer<typeof titleTranslationsSchema>;
 export type ReadAllDto = z.infer<typeof readAllSchema>;
 export type UpdateItemDto = z.infer<typeof updateItemSchema>;
 export type SaveCredentialDto = z.infer<typeof saveCredentialSchema>;

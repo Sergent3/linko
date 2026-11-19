@@ -1,11 +1,15 @@
 import { prisma } from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
+import { hiddenFolderIds } from '../../lib/hidden-sections';
 
-export async function listFolders(userId: string) {
+export async function listFolders(userId: string, revealHidden = false) {
+  // Sezioni nascoste: le loro cartelle e sottocartelle non si vedono finché non si sblocca col PIN
+  const secret = await hiddenFolderIds(userId, revealHidden);
+  const outside = secret.length > 0 ? { id: { notIn: secret } } : {};
   return prisma.folder.findMany({
-    where: { userId },
+    where: { userId, ...outside },
     include: {
-      children: { include: { _count: { select: { bookmarks: true } } } },
+      children: { where: outside, include: { _count: { select: { bookmarks: true } } } },
       _count: { select: { bookmarks: true } },
     },
     orderBy: { name: 'asc' },

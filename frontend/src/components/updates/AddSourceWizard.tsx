@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { Search, Check, ChevronLeft, Rss, LayoutList, Link2, Folder as FolderIcon, KeyRound, MessagesSquare, Crosshair, Puzzle } from 'lucide-react';
 import Modal from '@/components/ui/Modal';
 import CredentialForm from './CredentialForm';
-import { bookmarks as bookmarksApi, watchApi } from '@/lib/api';
+import { bookmarks as bookmarksApi, extensionApi, watchApi } from '@/lib/api';
+import { threadOf } from '@/lib/group-items';
 import { detectExtension, EXTENSION_VERSION, fetchViaExtension, grantExtension, originOf, type ExtensionState } from '@/lib/extension';
 import type { Bookmark, ExtractedItem, FetchedPage, FoundFeed, SuggestedArea, WatchDelivery, WatchFetcher, WatchPreview, WatchSource } from '@/types/api';
 import { DELIVERY_OPTIONS } from './NotificationsModal';
@@ -157,6 +158,8 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
   const [ext, setExt] = useState<ExtensionState | null | undefined>(undefined);
   const [grantOrigin, setGrantOrigin] = useState<string | null>(null);
   const [viaExt, setViaExt] = useState(false);
+  // Estensione collegata su un altro computer (dal telefono qui non c'è): può controllare lei la fonte
+  const [homeBrowser, setHomeBrowser] = useState<{ online: boolean } | null | undefined>(undefined);
   const categories = [...new Set(sources.map((s) => s.category).filter((c): c is string => !!c))].sort((a, b) => a.localeCompare(b, 'it'));
   const [forum, setForum] = useState<string | null>(editing?.kind === 'FORUM' ? 'forum' : null);
   const [auth, setAuth] = useState<WatchPreview['auth']>();
@@ -171,8 +174,8 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
 
   // Segnalibri tra cui scegliere: il primo passo parte da qui, niente link da incollare
   useEffect(() => {
-    bookmarksApi.list({ page: 1, limit: 2000 })
-      .then((res) => setAllBookmarks(res.data ?? []))
+    bookmarksApi.listAll()
+      .then(setAllBookmarks)
       .catch(() => { setAllBookmarks([]); setManualMode(true); });
   }, []);
 
@@ -205,6 +208,45 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
   useEffect(() => {
     if ((blocked || fetcher === 'EXTENSION') && ext === undefined) detectExtension().then(setExt);
   }, [blocked, fetcher, ext]);
+
+  useEffect(() => {
+    if (!blocked || homeBrowser !== undefined) return;
+    extensionApi.status()
+      .then(({ tokens }) => {
+        // L'agente del viewer gira sul VPS: lo blocca la stessa verifica del server
+        const browsers = tokens.filter((t) => !t.version?.startsWith('viewer-') && t.lastSeenAt);
+        if (browsers.length === 0) return setHomeBrowser(null);
+        const online = browsers.some((t) => Date.now() - new Date(t.lastSeenAt!).getTime() < 5 * 60_000);
+        setHomeBrowser({ online });
+      })
+      .catch(() => setHomeBrowser(null));
+  }, [blocked, homeBrowser]);
+
+  /**
+   * Discussione su un sito che blocca il server, senza estensione in questo browser:
+   * la si aggiunge senza anteprima. Il server ci prova e, se la verifica lo blocca,
+   * la passa all'estensione collegata sull'altro computer.
+   */
+  function followWithoutPreview() {
+    const base = threadOf(url.trim());
+    if (!base) return;
+    const slug = decodeURIComponent(base.split('/').pop() ?? '').replace(/\.\d+$/, '').replace(/[-_]+/g, ' ').trim();
+    const title = bookmarkTitle.trim() || slug.replace(/(^|\s)\p{L}/gu, (c) => c.toUpperCase()) || hostname(base);
+    setError('');
+    setBlocked(false);
+    setFinalUrl(base);
+    setAreas([]);
+    setFeeds([]);
+    setFeedUrl('');
+    setSelector('');
+    setThread({ url: base, title, postCount: 0, sample: [] });
+    setFollowThread(true);
+    setForum('forum');
+    setFetcher('SERVER');
+    setIntervalMinutes(DEFAULT_FORUM_INTERVAL);
+    setName(title);
+    setStep('settings');
+  }
 
   async function analyze(target = url) {
     if (!target.trim()) return;
@@ -705,7 +747,7 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
           <input id="watch-name" name="name" className="input" autoComplete="off" data-autofocus value={name} onChange={(e) => setName(e.target.value)} />
 
           <span className="field-label mt-5" id="watch-interval-label">Frequenza dei controlli</span>
-          <div className="tabs" role="radiogroup" aria-labelledby="watch-interval-label">
+          <div className="tabs tabs-wrap" role="radiogroup" aria-labelledby="watch-interval-label">
             {INTERVALS.map((i) => (
               <button
                 key={i.value}
@@ -731,7 +773,7 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
           </p>
 
           <span className="field-label mt-5" id="watch-delivery-label">Novità</span>
-          <div className="tabs" role="radiogroup" aria-labelledby="watch-delivery-label">
+          <div className="tabs tabs-wrap" role="radiogroup" aria-labelledby="watch-delivery-label">
             {DELIVERY_OPTIONS.map((o) => (
               <button key={o.value} type="button" role="radio" aria-checked={delivery === o.value} className="tab" onClick={() => setDelivery(o.value)}>
                 {o.label}
@@ -791,6 +833,17 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
             (finché il computer è acceso e il browser aperto).
           </p>
           {ext === undefined && <div className="spinner" style={{ width: 16, height: 16 }} aria-label="Cerco l'estensione…" />}
+          {!editing && homeBrowser && !ext?.connected && threadOf(url.trim()) && (
+            <div className="flex flex-col gap-2 items-start mb-3">
+              <button type="button" className="btn btn-primary btn-sm" onClick={followWithoutPreview}>
+                <MessagesSquare size={14} aria-hidden="true" /> Segui la discussione senza anteprima
+              </button>
+              <span className="text-xs text-fg-faint">
+                In questo browser l&apos;estensione non c&apos;è, ma è collegata su un altro computer: i controlli li farà lei
+                {homeBrowser.online ? '.' : ', appena il computer è acceso e il browser aperto.'}
+              </span>
+            </div>
+          )}
           {ext === null && (
             <div className="flex flex-wrap items-center gap-2">
               <a href="/extension" target="_blank" rel="noopener" className="btn btn-primary btn-sm">Installa l&apos;estensione</a>

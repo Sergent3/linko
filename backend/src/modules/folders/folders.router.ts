@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import * as service from './folders.service';
+import { revealFrom } from '../../lib/hidden-sections';
 
 export const foldersRouter = Router();
 
@@ -14,7 +15,7 @@ const renameSchema = z.object({ name: z.string().min(1).max(255) });
 // GET /api/v1/folders
 foldersRouter.get('/', async (req, res, next) => {
   try {
-    res.json(await service.listFolders(req.user.id));
+    res.json(await service.listFolders(req.user.id, revealFrom(req)));
   } catch (err) {
     next(err);
   }

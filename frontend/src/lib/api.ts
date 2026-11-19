@@ -4,12 +4,16 @@ import type {
   BookmarkFilters,
   BookmarkListResponse,
   CreateBookmarkDto,
+  UpdateBookmarkDto,
   Folder,
   ImportResult,
   Tag,
   CreateWatchSourceDto,
   WatchItem,
+  ItemTag,
+  SearchChip,
   WatchItemContent,
+  MagazineResponse,
   NotificationSettings,
   WatchItemListResponse,
   WatchPreview,
@@ -22,11 +26,29 @@ import type {
   SaveCredentialDto,
   ExtensionStatus,
   FetchedPage,
+  SessionInfo,
 } from '@/types/api';
 
 const BASE = '/api/v1';
 
 // ── Token storage ──────────────────────────────────────────────────────────────
+
+/**
+ * Token di sblocco delle sezioni nascoste. Sta in sessionStorage: vale solo per questa
+ * scheda/sessione del browser, così le sezioni tornano nascoste chiudendo o riaprendo.
+ */
+export const hiddenUnlock = {
+  get(): string | null {
+    try { return sessionStorage.getItem('linko_hidden_unlock'); } catch { return null; }
+  },
+  set(token: string) {
+    try { sessionStorage.setItem('linko_hidden_unlock', token); } catch { /* storage non disponibile */ }
+  },
+  clear() {
+    try { sessionStorage.removeItem('linko_hidden_unlock'); } catch { /* storage non disponibile */ }
+  },
+  get active(): boolean { return !!this.get(); },
+};
 
 export const tokens = {
   get access(): string | null {
@@ -106,9 +128,17 @@ async function request<T>(
   const access = tokens.access;
   if (access) headers['Authorization'] = `Bearer ${access}`;
 
+  // Sblocco delle sezioni nascoste (per la sessione del browser): il backend le include
+  const unlock = hiddenUnlock.get();
+  if (unlock) headers['X-Hidden-Unlock'] = unlock;
+
   const res = await fetch(`${BASE}${path}`, { ...options, headers });
 
-  if (res.status === 401 && retry && tokens.refresh && !path.startsWith('/auth/')) {
+  // Su questi endpoint un 401 è la risposta attesa (password sbagliata, token
+  // rifiutato): ritentare dopo il rinnovo non ha senso. Per gli altri endpoint
+  // di /auth (sessioni…) un 401 può essere solo un access token scaduto: riprova.
+  const noAuthRetry = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/change-password'];
+  if (res.status === 401 && retry && tokens.refresh && !noAuthRetry.some((p) => path.startsWith(p))) {
     let newToken: string | null;
     if (isRefreshing) {
       newToken = await new Promise<string | null>((resolve) => { refreshQueue.push(resolve); });
@@ -133,7 +163,8 @@ async function request<T>(
 
   if (res.status === 204) return undefined as T;
 
-  const body = await res.json();
+  // Il proxy di Next risponde in testo semplice («Internal Server Error») se il backend non arriva
+  const body = await res.json().catch(() => ({ error: res.ok ? 'Risposta non valida dal server' : `Il server non ha risposto (HTTP ${res.status}): riprova` }));
   if (!res.ok) {
     const err = new Error(body.error ?? body.message ?? 'Errore sconosciuto') as Error & {
       status: number;
@@ -165,6 +196,32 @@ export const auth = {
       method: 'POST',
       body: JSON.stringify({ refreshToken: tokens.refresh }),
     }).finally(() => tokens.clear()),
+
+  /** Cambia la password; le altre sessioni vengono disconnesse (questa resta). */
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ ok: boolean }>('/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword, keepSessionToken: tokens.refresh ?? undefined }),
+    }),
+
+  /** Sessioni attive; il refresh token nell'header serve a riconoscere quella corrente */
+  sessions: () =>
+    request<SessionInfo[]>('/auth/sessions', {
+      headers: { 'X-Refresh-Token': tokens.refresh ?? '' },
+    }),
+
+  revokeSession: (id: string) =>
+    request<void>(`/auth/sessions/${id}`, {
+      method: 'DELETE',
+      headers: { 'X-Refresh-Token': tokens.refresh ?? '' },
+    }),
+
+  /** Disconnette tutti gli altri dispositivi, questa sessione resta attiva */
+  revokeOtherSessions: () =>
+    request<{ revoked: number }>('/auth/sessions', {
+      method: 'DELETE',
+      headers: { 'X-Refresh-Token': tokens.refresh ?? '' },
+    }),
 };
 
 // ── Bookmarks ──────────────────────────────────────────────────────────────────
@@ -180,7 +237,37 @@ export const bookmarks = {
     return request<BookmarkListResponse>(`/bookmarks${qs ? `?${qs}` : ''}`);
   },
 
+  /**
+   * Tutti i segnalibri, senza tetto massimo: pagine a cursore da 1000.
+   * (La paginazione offset saltava gli inserimenti fatti durante lo scaricamento
+   * e si fermava comunque a 2000 per pagina.)
+   */
+  listAll: async (): Promise<Bookmark[]> => {
+    const all: Bookmark[] = [];
+    let cursor: string | null = 'start';
+    for (let guard = 0; guard < 500; guard++) { // guardia anti-loop
+      const res = await bookmarks.list({ limit: 1000, cursor });
+      all.push(...res.data);
+      cursor = res.meta.nextCursor ?? null;
+      if (!cursor) break;
+    }
+    return all;
+  },
+
+  /**
+   * Ricerca server-side (stessa sintassi: "parole #tag"): filtra il DB, il
+   * riordino per rilevanza e l'evidenziazione restano al client.
+   */
+  search: (q: string, limit = 300) =>
+    request<Bookmark[]>(`/bookmarks/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+
   get: (id: string) => request<Bookmark>(`/bookmarks/${id}`),
+
+  bulkUpdate: (ids: string[], dto: { folderId?: string | null; isRead?: boolean }) =>
+    request<{ count: number }>('/bookmarks/bulk', {
+      method: 'PATCH',
+      body: JSON.stringify({ ids, ...dto }),
+    }),
 
   create: (dto: CreateBookmarkDto) =>
     request<Bookmark>('/bookmarks', {
@@ -188,7 +275,7 @@ export const bookmarks = {
       body: JSON.stringify(dto),
     }),
 
-  update: (id: string, dto: Partial<CreateBookmarkDto>) =>
+  update: (id: string, dto: UpdateBookmarkDto) =>
     request<Bookmark>(`/bookmarks/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(dto),
@@ -335,12 +422,32 @@ export const watchApi = {
   renameCategory: (from: string, to: string | null) =>
     request<{ updated: number }>('/watch/categories/rename', { method: 'POST', body: JSON.stringify({ from, to }) }),
 
+  /** Esclude (o riammette) una categoria dalla vista "Tutti". */
+  setCategoryHidden: (name: string, hidden: boolean) =>
+    request<{ name: string; hiddenFromAll: boolean }>('/watch/categories/hidden', { method: 'PUT', body: JSON.stringify({ name, hidden }) }),
+
+  // ── Sezioni nascoste (protette da PIN) ──
+  hiddenStatus: () =>
+    request<{ hasPin: boolean; hiddenCategories: string[] }>('/watch/hidden/status'),
+  setHiddenPin: (pin: string, currentPin?: string) =>
+    request<{ ok: boolean }>('/watch/hidden/pin', { method: 'POST', body: JSON.stringify({ pin, currentPin }) }),
+  unlockHidden: (pin: string) =>
+    request<{ token: string }>('/watch/hidden/unlock', { method: 'POST', body: JSON.stringify({ pin }) }),
+  setCategoryHiddenSection: (name: string, hidden: boolean) =>
+    request<{ name: string; hidden: boolean }>('/watch/categories/hidden-section', { method: 'PUT', body: JSON.stringify({ name, hidden }) }),
+
+  /** Tipi di fonte spenti negli aggiornamenti: nascosti ma ancora controllati. */
+  // "FORUM" spegne i forum ovunque, "FORUM|<categoria>" solo in quella categoria
+  hiddenKinds: () => request<{ kinds: string[] }>('/watch/hidden-kinds'),
+  setHiddenKinds: (kinds: string[]) =>
+    request<{ kinds: string[] }>('/watch/hidden-kinds', { method: 'PUT', body: JSON.stringify({ kinds }) }),
+
   checkNow: (id: string) => request<WatchSource>(`/watch/sources/${id}/check`, { method: 'POST' }),
 
   /** Controlla subito tutte le fonti attive. */
   syncAll: () => request<{ server: number; browser: number }>('/watch/sync', { method: 'POST' }),
 
-  items: (filters: { page?: number; limit?: number; sourceId?: string; domain?: string; category?: string; unread?: boolean } = {}) => {
+  items: (filters: { page?: number; limit?: number; sourceId?: string; domain?: string; category?: string; unread?: boolean; q?: string; qAlt?: string; expand?: boolean; tagId?: string } = {}) => {
     const params = new URLSearchParams();
     Object.entries(filters).forEach(([k, v]) => {
       if (v !== undefined && v !== null) params.set(k, String(v));
@@ -349,16 +456,48 @@ export const watchApi = {
     return request<WatchItemListResponse>(`/watch/items${qs ? `?${qs}` : ''}`);
   },
 
+  /** Traduzioni italiane dei titoli, salvate per la ricerca. */
+  saveTitleTranslations: (pairs: { title: string; it: string }[]) =>
+    request<{ updated: number }>('/watch/items/title-translations', { method: 'PUT', body: JSON.stringify({ pairs }) }),
+
   updateItem: (id: string, dto: Partial<Pick<WatchItem, 'isRead' | 'isHidden'>>) =>
     request<WatchItem>(`/watch/items/${id}`, { method: 'PATCH', body: JSON.stringify(dto) }),
 
   readAll: (scope: { sourceId?: string; domain?: string; category?: string } = {}) =>
     request<{ updated: number }>('/watch/items/read-all', { method: 'POST', body: JSON.stringify(scope) }),
 
-  saveItem: (id: string) => request<WatchItem>(`/watch/items/${id}/save`, { method: 'POST' }),
+  /** Salva come segnalibro: nella cartella della categoria della fonte, figlio del segnalibro del sito. */
+  saveItem: (id: string) => request<WatchItem & {
+    savedFolder: { id: string; name: string } | null;
+    savedParent: { id: string; title: string } | null;
+  }>(`/watch/items/${id}/save`, { method: 'POST' }),
 
   /** Post o articolo da leggere nell'anteprima. */
   itemContent: (id: string) => request<WatchItemContent>(`/watch/items/${id}/content`),
+
+  magazine: (opts: { days?: number; limit?: number; perSource?: number; category?: string; order?: 'rare' | 'busy' | 'recent'; q?: string; qAlt?: string; tagId?: string } = {}) => {
+    const params = new URLSearchParams();
+    Object.entries(opts).forEach(([k, v]) => { if (v !== undefined) params.set(k, String(v)); });
+    const qs = params.toString();
+    return request<MagazineResponse>(`/watch/magazine${qs ? `?${qs}` : ''}`);
+  },
+
+  /** Tag da una parola selezionata: va sull'articolo e diventa chip di ricerca. */
+  addItemTag: (id: string, word: string) =>
+    request<ItemTag>(`/watch/items/${id}/tags`, { method: 'POST', body: JSON.stringify({ word }) }),
+  removeItemTag: (id: string, tagId: string) =>
+    request<void>(`/watch/items/${id}/tags/${tagId}`, { method: 'DELETE' }),
+  searchChips: () => request<SearchChip[]>('/watch/search-chips'),
+  removeSearchChip: (tagId: string) => request<void>(`/watch/search-chips/${tagId}`, { method: 'DELETE' }),
+
+  itemImage: (id: string) => request<{ image: string | null }>(`/watch/items/${id}/image`),
+
+  /** Riassunto a punti (DeepSeek), salvato dopo la prima volta. */
+  itemSummary: (id: string, html?: string, force = false) =>
+    request<{ bullets: string[]; conclusion: string; cached: boolean }>(`/watch/items/${id}/summary`, { method: 'POST', body: JSON.stringify({ html, force }) }),
+
+  itemBrief: (id: string, html?: string, force?: boolean) =>
+    request<{ brief: string; cached: boolean }>(`/watch/items/${id}/brief`, { method: 'POST', body: JSON.stringify({ html, force }) }),
 
   // Accessi ai siti con login (cookie di sessione)
   credentials: () => request<SiteCredential[]>('/watch/credentials'),

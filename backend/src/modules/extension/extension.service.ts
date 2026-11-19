@@ -9,7 +9,8 @@
  */
 import { createHash, randomBytes } from 'crypto';
 import { prisma } from '../../lib/prisma';
-import { watchQueue } from '../../lib/queue';
+import { ADULT_CATEGORY, watchAdultQueue, watchQueue } from '../../lib/queue';
+import { redis } from '../../lib/redis';
 import { AppError } from '../../middleware/error.middleware';
 import type { AgentResultDto } from './extension.schema';
 
@@ -34,6 +35,46 @@ const failedOn = new Map<string, Map<string, number>>();
 function isExcluded(sourceId: string, tokenId: string, now: number): boolean {
   const until = failedOn.get(sourceId)?.get(tokenId);
   return until !== undefined && until > now;
+}
+
+// Fonti del server passate temporaneamente al browser: verifica anti-bot che il
+// server non supera (scritte dal worker, vedi worker/src/watch/handoff.ts)
+const HANDOFF_KEY = 'linko-handoff';
+
+// Pagine perse di una discussione da recuperare (scritte dal worker, vedi worker/src/watch/catchup.ts)
+const CATCHUP_KEY = 'linko-catchup';
+
+/** Pagina da aprire per ogni fonte con un recupero in corso, al posto dell'ultima. */
+async function catchUpUrls(ids: string[]): Promise<Map<string, string>> {
+  if (ids.length === 0) return new Map();
+  const raw = await redis.hmget(CATCHUP_KEY, ...ids);
+  const out = new Map<string, string>();
+  raw.forEach((v, i) => {
+    if (!v) return;
+    try {
+      const c = JSON.parse(v) as { url: string; until: number };
+      if (c.until > Date.now()) out.set(ids[i], c.url);
+    } catch { /* valore non valido: si apre l'ultima pagina */ }
+  });
+  return out;
+}
+
+export async function handedOff(): Promise<string[]> {
+  await redis.zremrangebyscore(HANDOFF_KEY, '-inf', Date.now());
+  return redis.zrange(HANDOFF_KEY, 0, -1);
+}
+
+/**
+ * Fonti che il browser deve controllare: quelle dell'estensione e quelle passate dal server.
+ * Queste ultime non vanno all'agente del viewer: esce dall'IP del VPS, bloccato come il server.
+ */
+async function browserSources(tokenId?: string) {
+  if (tokenId) {
+    const token = await prisma.extensionToken.findUnique({ where: { id: tokenId }, select: { version: true } });
+    if (token?.version?.startsWith('viewer-')) return { fetcher: 'EXTENSION' as const };
+  }
+  const ids = await handedOff();
+  return { OR: [{ fetcher: 'EXTENSION' as const }, ...(ids.length > 0 ? [{ id: { in: ids } }] : [])] };
 }
 
 function hashToken(token: string): string {
@@ -121,8 +162,9 @@ export async function authenticate(token: string, info: { version?: string; brow
  */
 export async function jobs(userId: string, tokenId: string) {
   const now = new Date();
+  const mine = await browserSources(tokenId);
   const candidates = await prisma.watchSource.findMany({
-    where: { userId, fetcher: 'EXTENSION', isActive: true, nextCheckAt: { lte: now } },
+    where: { userId, ...mine, isActive: true, nextCheckAt: { lte: now } },
     select: { id: true, name: true, mode: true, url: true, feedUrl: true, currentIntervalMinutes: true },
     orderBy: { nextCheckAt: 'asc' },
     take: CANDIDATES,
@@ -140,14 +182,15 @@ export async function jobs(userId: string, tokenId: string) {
   }
   // Tutti i siti delle fonti dell'estensione: servono i permessi anche per quelli non ancora scaduti
   const all = await prisma.watchSource.findMany({
-    where: { userId, fetcher: 'EXTENSION', isActive: true },
+    where: { userId, ...mine, isActive: true },
     select: { mode: true, url: true, feedUrl: true },
   });
+  const catchUps = await catchUpUrls(due.map((s) => s.id));
   const origins = [...new Set(all.map((s) => originOf(targetUrl(s))).filter((o): o is string => !!o))];
   return {
     pollSeconds: POLL_SECONDS,
     origins,
-    jobs: due.map((s) => ({ sourceId: s.id, name: s.name, url: targetUrl(s) })),
+    jobs: due.map((s) => ({ sourceId: s.id, name: s.name, url: catchUps.get(s.id) ?? targetUrl(s) })),
   };
 }
 
@@ -158,13 +201,16 @@ const ERROR_MESSAGES: Record<NonNullable<AgentResultDto['error']>, string> = {
 };
 
 export async function result(userId: string, tokenId: string, dto: AgentResultDto) {
-  const source = await prisma.watchSource.findFirst({ where: { id: dto.sourceId, userId, fetcher: 'EXTENSION' } });
+  const source = await prisma.watchSource.findFirst({ where: { id: dto.sourceId, userId, ...(await browserSources()) } });
   if (!source) throw new AppError(404, 'Fonte non trovata');
 
   if (dto.page) {
     failedOn.delete(source.id);
-    // Il worker la elabora come un controllo normale, senza contattare il sito
-    await watchQueue.add(
+    // Il worker la elabora come un controllo normale, senza contattare il sito.
+    // Le fonti della sezione adulti (SimpCity e categoria 🔞 Adulti) vanno sulla corsia
+    // dedicata, così non restano in fila dietro i controlli di tutte le altre fonti.
+    const queue = source.category === ADULT_CATEGORY ? watchAdultQueue : watchQueue;
+    await queue.add(
       'check',
       { type: 'check', sourceId: source.id, page: dto.page },
       { removeOnComplete: true, removeOnFail: 20 },
@@ -174,11 +220,18 @@ export async function result(userId: string, tokenId: string, dto: AgentResultDt
 
   // Fallita in questo browser: se un altro collegamento attivo può ancora provarci, passa a lui subito
   const now = Date.now();
+  console.log(`[extension] ${source.url}: ${dto.error}${dto.message ? ` (${dto.message})` : ''} dal collegamento ${tokenId}`);
   const failed = failedOn.get(source.id) ?? new Map<string, number>();
   failed.set(tokenId, now + source.currentIntervalMinutes * 60_000);
   failedOn.set(source.id, failed);
   const others = await prisma.extensionToken.findMany({
-    where: { userId, id: { not: tokenId }, lastSeenAt: { gte: new Date(now - ALIVE_MS) } },
+    where: {
+      userId,
+      id: { not: tokenId },
+      lastSeenAt: { gte: new Date(now - ALIVE_MS) },
+      // Le fonti passate dal server l'agente del viewer non le riceve (vedi browserSources)
+      ...(source.fetcher !== 'EXTENSION' && { NOT: { version: { startsWith: 'viewer-' } } }),
+    },
     select: { id: true },
   });
   if (others.some((t) => !isExcluded(source.id, t.id, now))) {

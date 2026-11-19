@@ -33,7 +33,9 @@ add() { problems+=("$1"$'\t'"$2"); }
 
 # ── Container ────────────────────────────────────────────────────────────────
 for svc in postgres redis backend worker frontend browser; do
-  st=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "linko-$svc-1" 2>/dev/null || echo "assente")
+  # Il numero nel nome cambia quando il container viene ricreato (linko-worker-2…): si cerca per servizio
+  cid=$(docker ps -aq --filter "label=com.docker.compose.project=linko" --filter "label=com.docker.compose.service=$svc" | head -1)
+  st=$( [ -n "$cid" ] && docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null || echo "assente")
   case "$st" in
     "running "|"running healthy"|"running starting") ;;
     *) add "container:$svc" "Il servizio $svc non è attivo ($st)" ;;

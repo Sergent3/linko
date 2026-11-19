@@ -46,6 +46,8 @@ const DOMAIN_RULES: DomainRule[] = [
   { pattern: /notion\.so|obsidian\.md|roamresearch\.com/, tags: ['productivity', 'notes'] },
   // Shopping
   { pattern: /amazon\.|ebay\.com|etsy\.com/, tags: ['shopping', 'ecommerce'] },
+  // Adulti
+  { pattern: /influencersgonewild\.|simpcity\.|nudostar\.|fapello\.|erome\.com|thothub\.com|f95zone\.(to|com)|socialmediagirls\.com|thefappeningblog\.com|fappeningbook\.com|celebjihad\.com|coomer\.su|bunkr\.|wildskirts\.|nudogram\.com|faponic\.com|leakhive\.com|pictoa\.com|babepedia\.com|imagefap\.com|thefap\.net|hotzxgirl\.com|heroero\.com|scandalplanet\.com|aznude\.com|mopoga\.com|adultgames\.me|porngameshub\.com|leakedmodels\.com|erothots1\.com|onlyfansleaks\.com|pin\.porn/, tags: ['adults', 'forum'] },
 ];
 
 /**

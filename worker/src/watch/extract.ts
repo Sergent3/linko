@@ -80,12 +80,24 @@ function absUrl(href: string | undefined, baseUrl: string): string | null {
 }
 
 function cleanText(s: string): string {
-  return s.replace(/\s+/g, ' ').trim();
+  // Alcuni siti servono emoji spezzate (surrogate isolati): Postgres/Prisma le rifiutano.
+  // Array.from tiene insieme le coppie valide; ciò che resta tra D800-DFFF è isolato.
+  const wellFormed = Array.from(s, (c) => {
+    const cp = c.codePointAt(0)!;
+    return cp >= 0xd800 && cp <= 0xdfff ? '�' : c;
+  }).join('');
+  return wellFormed.replace(/\s+/g, ' ').trim();
 }
 
 /** Toglie le liste di hashtag (#tag #tag #tag…) che alcuni siti accodano al titolo. */
 function stripHashtags(s: string): string {
   return cleanText(s.replace(/(?:\s*#[\p{L}\p{N}_-]+){3,}/gu, ' '));
+}
+
+/** Tronca senza spezzare una coppia surrogata (emoji a cavallo del limite). */
+function truncate(s: string, max: number): string {
+  const chars = Array.from(s);
+  return chars.length > max ? chars.slice(0, max).join('') : s;
 }
 
 /** Primo link "significativo" dentro un blocco: quello col testo più lungo. */
@@ -104,7 +116,7 @@ function bestLink($: cheerio.CheerioAPI, block: AnyNode, baseUrl: string): Extra
       const attr = cleanText($a.attr('title') ?? '');
       const title = attr.length > text.length && stripHashtags(attr).length >= MIN_TITLE_LEN ? stripHashtags(attr) : text;
       if (title.length < MIN_TITLE_LEN) return;
-      if (!best || title.length > best.title.length) best = { title: title.slice(0, 300), url };
+      if (!best || title.length > best.title.length) best = { title: truncate(title, 300), url };
     });
   if (!best) return null;
   const dt = $(block).find('time[datetime]').first().attr('datetime');

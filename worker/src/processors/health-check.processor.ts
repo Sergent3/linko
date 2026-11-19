@@ -2,8 +2,9 @@
  * Health Check Processor
  *
  * Controlla se un URL è ancora raggiungibile e registra lo status HTTP.
- * Usa HEAD (senza scaricare il body) per minimizzare il traffico.
- * Fallback a GET se il server non supporta HEAD (405 Method Not Allowed).
+ * Usa una GET con Range: bytes=0-0 (scarica un solo byte) e gli header realistici
+ * dello scraping: un HEAD anonimo con User-Agent "axios/x" fa scattare quasi ogni
+ * anti-bot (403) anche su siti vivissimi (medium, udemy, thehackernews…).
  *
  * httpStatus nel DB:
  *   200-399 → OK / redirect
@@ -14,7 +15,8 @@
 
 import { Job } from 'bullmq';
 import axios from 'axios';
-import { isBlockedStatus, proxyAgent, proxyAvailable } from '../watch/proxy';
+import { isBlockedStatus, isProxyFailure, markProxyDown, proxyAgent, proxyAvailable } from '../watch/proxy';
+import { SCRAPING_HEADERS } from '../watch/http';
 import { prisma } from '../lib/prisma';
 import { config } from '../config';
 
@@ -25,21 +27,19 @@ export interface HealthCheckJobData {
 
 const TIMEOUT = config.HTTP_CHECK_TIMEOUT_MS;
 
-/** Stato HTTP dell'URL (0 se irraggiungibile): HEAD, oppure GET se HEAD non è supportato. */
+/** Stato HTTP dell'URL (0 se irraggiungibile): GET di un solo byte con header da browser. */
 async function check(url: string, viaProxy: boolean): Promise<number> {
-  const opts = {
-    timeout: TIMEOUT,
-    maxRedirects: 5,
-    validateStatus: () => true,
-    ...(viaProxy && { httpAgent: proxyAgent(), httpsAgent: proxyAgent(), proxy: false as const }),
-  };
   try {
-    let response = await axios.head(url, opts);
-    // Alcuni server non supportano HEAD → fallback a GET con responseType stream
-    if (response.status === 405) {
-      response = await axios.get(url, { ...opts, responseType: 'stream' });
-      response.data.destroy(); // Chiudi subito lo stream senza scaricare il body
-    }
+    const response = await axios.get(url, {
+      timeout: TIMEOUT,
+      maxRedirects: 5,
+      validateStatus: () => true,
+      responseType: 'stream',
+      // Range: un solo byte → i server conformi rispondono 206 senza inviare il body
+      headers: { ...SCRAPING_HEADERS, Range: 'bytes=0-0' },
+      ...(viaProxy && { httpAgent: proxyAgent(), httpsAgent: proxyAgent(), proxy: false as const }),
+    });
+    response.data.destroy(); // Chiudi subito lo stream senza scaricare l'eventuale body
     return response.status;
   } catch {
     return 0; // Timeout / DNS fail / connection refused
@@ -53,7 +53,14 @@ export async function healthCheckProcessor(job: Job<HealthCheckJobData>): Promis
   // Sito che blocca l'IP del VPS: un tentativo dal proxy residenziale, se configurato
   if ((httpStatus === 0 || isBlockedStatus(httpStatus)) && proxyAvailable() && !/\.onion(:\d+)?(\/|$)/i.test(url.replace(/^https?:\/\//, ''))) {
     const viaProxy = await check(url, true);
-    if (viaProxy !== 0 && !isBlockedStatus(viaProxy)) httpStatus = viaProxy;
+    // 407: il proxy rifiuta le credenziali, non è lo stato del sito
+    if (isProxyFailure(viaProxy)) markProxyDown(`HTTP ${viaProxy}`);
+    // Mi fido del proxy solo se dà una risposta vera del sito (2xx/3xx o 4xx non
+    // di blocco): i proxy gratuiti falliscono spesso con 502/504/444, che NON sono
+    // lo stato del sito e sovrascriverebbero quello buono con un falso errore.
+    else if (viaProxy >= 200 && viaProxy < 500 && viaProxy !== 444 && !isBlockedStatus(viaProxy)) {
+      httpStatus = viaProxy;
+    }
   }
 
   await prisma.bookmark.update({

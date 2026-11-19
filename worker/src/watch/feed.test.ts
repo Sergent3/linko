@@ -90,6 +90,29 @@ describe('parseFeed', () => {
   });
 });
 
+describe('copertina dalle voci', () => {
+  it('estrae immagine da enclosure, media:*, itunes e content:encoded (con entità)', () => {
+    const xml = `<?xml version="1.0"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+      <title>F</title>
+      <item><title>enc</title><link>https://s.example/a</link><enclosure url="https://s.example/a.jpg" type="image/jpeg"/></item>
+      <item><title>media</title><link>https://s.example/b</link><media:content url="https://s.example/b.png" medium="image"/></item>
+      <item><title>itunes</title><link>https://s.example/c</link><itunes:image href="https://s.example/c.webp"/></item>
+      <item><title>inline</title><link>https://s.example/d</link><content:encoded>&lt;p&gt;&lt;img src="https://s.example/d.jpg?x=1&amp;#038;y=2"&gt;&lt;/p&gt;</content:encoded></item>
+      <item><title>relativo</title><link>https://s.example/sez/e</link><description>&lt;img src="/img/e.png"&gt;</description></item>
+      <item><title>senza</title><link>https://s.example/f</link><description>solo testo</description></item>
+      </channel></rss>`;
+    const feed = parseFeed(xml, 'https://s.example/');
+    const img = (t: string) => feed!.items.find((i) => i.title === t)?.image;
+    expect(img('enc')).toBe('https://s.example/a.jpg');
+    expect(img('media')).toBe('https://s.example/b.png');
+    expect(img('itunes')).toBe('https://s.example/c.webp');
+    expect(img('inline')).toBe('https://s.example/d.jpg?x=1&y=2');
+    expect(img('relativo')).toBe('https://s.example/img/e.png');
+    expect(img('senza')).toBeUndefined();
+  });
+});
+
 describe('scoperta feed', () => {
   const PAGE = `<html><head>
     <link rel="alternate" type="application/rss+xml" title="Articoli" href="/feed/">

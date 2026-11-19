@@ -13,7 +13,7 @@ interface Props {
 
 /** Cestino: la conferma di svuotamento ed eliminazione definitiva è gestita dalla pagina. */
 export default function TrashWidget({ bookmarks, onRestore, onHardDelete, onEmptyTrash }: Props) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
 
   if (bookmarks.length === 0) return null;
 

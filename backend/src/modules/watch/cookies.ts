@@ -3,6 +3,7 @@
  *   - intestazione:  "Cookie: a=1; b=2"  oppure  "a=1; b=2"
  *   - cookies.txt (Netscape): righe separate da tab, 7 campi
  *   - JSON delle estensioni (Cookie-Editor e simili): [{ name, value, domain }]
+ *   - comando curl ("Copia come cURL" degli strumenti per sviluppatori)
  * Il risultato è il valore dell'intestazione Cookie da inviare al sito.
  */
 
@@ -15,6 +16,8 @@ export class CookieInputError extends Error {}
 export interface ParsedCookies {
   header: string;
   names: string[];
+  /** Solo dal comando curl: lo User-Agent del browser che ha fatto la richiesta */
+  userAgent?: string;
 }
 
 /** "https://www.Esempio.it/x" o "esempio.it" → "esempio.it" */
@@ -54,9 +57,113 @@ function fromPairs(pairs: Array<[string, string]>): ParsedCookies {
   return { header, names: [...map.keys()] };
 }
 
+const ANSI_ESCAPES: Record<string, string> = { n: '\n', r: '\r', t: '\t' };
+
+/** Divide un comando in argomenti come la shell: virgolette, $'…', backslash e righe spezzate con \ */
+function shellWords(command: string): string[] {
+  const words: string[] = [];
+  let word = '';
+  let started = false;
+  let i = 0;
+  const unterminated = () => new CookieInputError('Comando curl incompleto: ricopialo per intero');
+
+  while (i < command.length) {
+    const c = command[i];
+    if (/\s/.test(c)) {
+      if (started) words.push(word);
+      word = '';
+      started = false;
+      i++;
+    } else if (c === '\\') {
+      if (i + 1 >= command.length) throw unterminated();
+      const next = command[i + 1];
+      if (next === '\r' && command[i + 2] === '\n') i += 3;
+      else if (next === '\n') i += 2;
+      else { word += next; started = true; i += 2; }
+    } else if (c === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) throw unterminated();
+      word += command.slice(i + 1, end);
+      started = true;
+      i = end + 1;
+    } else if (c === '"' || (c === '$' && command[i + 1] === "'")) {
+      // Tra "…" il backslash vale per pochi caratteri, in $'…' introduce le sequenze di escape
+      const ansi = c === '$';
+      const quote = ansi ? "'" : '"';
+      i += ansi ? 2 : 1;
+      for (;;) {
+        if (i >= command.length) throw unterminated();
+        const q = command[i];
+        if (q === quote) break;
+        if (q !== '\\') { word += q; i++; continue; }
+        const e = command[i + 1];
+        if (e === undefined) throw unterminated();
+        if (ansi && e === 'x') {
+          const hex = /^[0-9a-f]{1,2}/i.exec(command.slice(i + 2))?.[0] ?? '';
+          word += String.fromCharCode(parseInt(hex || '0', 16));
+          i += 2 + hex.length;
+        } else if (ansi && e === 'u') {
+          const hex = /^[0-9a-f]{1,4}/i.exec(command.slice(i + 2))?.[0] ?? '';
+          word += String.fromCharCode(parseInt(hex || '0', 16));
+          i += 2 + hex.length;
+        } else {
+          if (ansi) word += ANSI_ESCAPES[e] ?? e;
+          else if ('"\\$`'.includes(e)) word += e;
+          else if (e !== '\n') word += `\\${e}`;
+          i += 2;
+        }
+      }
+      started = true;
+      i++;
+    } else {
+      word += c;
+      started = true;
+      i++;
+    }
+  }
+  if (started) words.push(word);
+  return words;
+}
+
+/** Comando curl: cookie da -b/--cookie e -H "cookie: …", User-Agent da -A o -H, indirizzo per il controllo del sito */
+function parseCurl(text: string, domain: string): ParsedCookies {
+  // "Copia come cURL (cmd)" di Windows: ^ fa da carattere di escape
+  const command = /\s\^"/.test(text) ? text.replace(/\^([\s\S])/g, '$1') : text;
+  const words = shellWords(command).slice(1);
+
+  const cookies: string[] = [];
+  let userAgent: string | undefined;
+  let url = words.find((w) => /^https?:\/\//i.test(w));
+  words.forEach((word, i) => {
+    const value = words[i + 1] ?? '';
+    if (word === '--url') url = value;
+    else if (word === '-A' || word === '--user-agent') userAgent = value;
+    // Senza "=" il valore di -b è il nome di un file di cookie, che qui non esiste
+    else if ((word === '-b' || word === '--cookie') && value.includes('=')) cookies.push(value);
+    else if (word === '-H' || word === '--header') {
+      const colon = value.indexOf(':');
+      const name = value.slice(0, Math.max(colon, 0)).trim().toLowerCase();
+      if (name === 'cookie') cookies.push(value.slice(colon + 1));
+      else if (name === 'user-agent') userAgent = value.slice(colon + 1).trim();
+    }
+  });
+
+  if (url) {
+    let host: string;
+    try { host = new URL(url).hostname; } catch { throw new CookieInputError('Indirizzo non valido nel comando curl'); }
+    if (!cookieDomainMatches(host, domain)) throw new CookieInputError(`Il comando curl è per ${host}, non per ${domain}`);
+  }
+  if (cookies.length === 0) throw new CookieInputError('Nel comando curl non ci sono cookie: copialo da una richiesta fatta dopo il login');
+
+  const parsed = parseCookieInput(cookies.join('; '), domain);
+  return userAgent ? { ...parsed, userAgent } : parsed;
+}
+
 export function parseCookieInput(input: string, domain: string): ParsedCookies {
   const text = input.trim();
   if (!text) throw new CookieInputError('Incolla i cookie del sito');
+
+  if (/^curl(\.exe)?\s/i.test(text)) return parseCurl(text, domain);
 
   // JSON delle estensioni
   if (text.startsWith('[') || text.startsWith('{')) {

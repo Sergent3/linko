@@ -15,7 +15,8 @@ export default function HomePage() {
   }, [user, loading, router]);
 
   return (
-    <div className="min-h-screen page-bg text-zinc-100">
+    // La landing resta scura anche con l'app in tema chiaro: sfondo dedicato
+    <div className="min-h-screen landing-bg text-zinc-100">
 
       {/* ── Nav ── */}
       <header className="max-w-6xl mx-auto flex items-center justify-between px-6 py-5">
@@ -63,6 +64,25 @@ export default function HomePage() {
               Accedi
             </Link>
           </div>
+        </div>
+      </section>
+
+      {/* ── Il prodotto ── */}
+      <section className="max-w-6xl mx-auto px-6 pb-24">
+        <div className="shot-frame">
+          <div className="shot-frame-bar" aria-hidden="true">
+            <span className="shot-dot" /><span className="shot-dot" /><span className="shot-dot" />
+            <span className="shot-url">linko · segnalibri</span>
+          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/screenshot.webp"
+            alt="La dashboard di Linko: cartelle a sinistra, segnalibri a schede con copertine e tag"
+            width={1440}
+            height={900}
+            className="w-full h-auto block"
+            loading="lazy"
+          />
         </div>
       </section>
 

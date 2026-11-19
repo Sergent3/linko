@@ -1,9 +1,9 @@
 /**
- * Tag Processor — AI Tagging via Claude API
+ * Tag Processor — AI Tagging via DeepSeek (API compatibile OpenAI)
  *
  * Flusso:
  * 1. Recupera il bookmark e le cartelle dell'utente dal DB
- * 2. Chiama Claude con un prompt strutturato
+ * 2. Chiama DeepSeek con un prompt strutturato
  * 3. Salva i tag con source='AI'
  * 4. Assegna la cartella suggerita (solo se il bookmark non ne ha già una)
  *
@@ -12,9 +12,10 @@
  */
 
 import { Job } from 'bullmq';
-import Anthropic from '@anthropic-ai/sdk';
 import { prisma } from '../lib/prisma';
 import { config } from '../config';
+
+const TIMEOUT_MS = 60_000;
 
 export interface TagJobData {
   bookmarkId: string;
@@ -35,8 +36,8 @@ function isOnion(url: string): boolean {
 export async function tagProcessor(job: Job<TagJobData>): Promise<void> {
   const { bookmarkId, userId, url, title, description } = job.data;
 
-  if (!config.ANTHROPIC_API_KEY) {
-    console.log(`[tag] ANTHROPIC_API_KEY non configurato — skip per ${bookmarkId}`);
+  if (!config.DEEPSEEK_API_KEY) {
+    console.log(`[tag] DEEPSEEK_API_KEY non configurato — skip per ${bookmarkId}`);
     return;
   }
 
@@ -84,15 +85,25 @@ ${folderList}
 Rispondi SOLO con JSON valido, senza markdown, senza testo aggiuntivo.
 Esempio: {"tags":["privacy","tor","darkweb"],"folderId":"cuid123"}`;
 
-  const client = new Anthropic({ apiKey: config.ANTHROPIC_API_KEY });
-
-  const response = await client.messages.create({
-    model: 'claude-haiku-4-5-20251001',
-    max_tokens: 256,
-    messages: [{ role: 'user', content: prompt }],
+  const res = await fetch(`${config.DEEPSEEK_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.DEEPSEEK_API_KEY}` },
+    body: JSON.stringify({
+      model: config.DEEPSEEK_MODEL,
+      temperature: 0.2,
+      max_tokens: 256,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: prompt }],
+    }),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`DeepSeek ${res.status}: ${detail.slice(0, 300)}`);
+  }
 
-  const raw = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+  const raw = data.choices?.[0]?.message?.content?.trim() ?? '';
   // Rimuove eventuali backtick markdown (```json ... ```)
   const text = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
 
@@ -100,7 +111,7 @@ Esempio: {"tags":["privacy","tor","darkweb"],"folderId":"cuid123"}`;
   try {
     parsed = JSON.parse(text);
   } catch {
-    console.error(`[tag] Risposta non valida da Claude per ${bookmarkId}:`, text);
+    console.error(`[tag] Risposta non valida da DeepSeek per ${bookmarkId}:`, text);
     return;
   }
 

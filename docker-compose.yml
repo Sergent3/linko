@@ -70,6 +70,8 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
       JWT_SECRET: ${JWT_SECRET}
       WATCH_SECRET_KEY: ${WATCH_SECRET_KEY:?WATCH_SECRET_KEY mancante in .env}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
       JWT_EXPIRY: ${JWT_EXPIRY:-15m}
       JWT_REFRESH_EXPIRY_DAYS: ${JWT_REFRESH_EXPIRY_DAYS:-365}
@@ -101,6 +103,31 @@ services:
       - apparmor:unconfined
     restart: unless-stopped
 
+  # Rotatore di proxy gratuiti (spys.one) dietro un unico indirizzo HTTP.
+  # Sostituisce il proxy residenziale a consumo: RESIDENTIAL_PROXY_URL punta qui.
+  # Il pool è rigenerato ogni notte da proxy-pool/refresh.sh (cron 04:10).
+  proxy-pool:
+    image: node:22-alpine
+    container_name: linko-proxy-pool
+    networks: [linko-net]
+    command: ["node", "/app/server.mjs"]
+    init: true
+    mem_limit: 128m
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      POOL_FILE: /app/pool.txt
+      PORT: 8899
+      TZ: Europe/Rome
+    volumes:
+      - ./proxy-pool:/app:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8899/health || exit 1"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
   # Tor solo client per arricchire i segnalibri .onion (usato solo dal worker).
   # Nessuna porta pubblicata: SOCKS raggiungibile solo dalla rete interna.
   tor:
@@ -122,11 +149,13 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    environment:
+    environment: &worker-env
       NODE_ENV: production
       DATABASE_URL: postgresql://${POSTGRES_USER:-linko}:${POSTGRES_PASSWORD:-linkopass}@postgres:5432/${POSTGRES_DB:-linkodb}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      WATCH_CONCURRENCY: ${WATCH_CONCURRENCY:-10}
+      WATCH_DOMAIN_CONCURRENCY: ${WATCH_DOMAIN_CONCURRENCY:-2}
       WATCH_BLOCKED_IPS: ${WATCH_BLOCKED_IPS:-}
       WATCH_SECRET_KEY: ${WATCH_SECRET_KEY:?WATCH_SECRET_KEY mancante in .env}
       LINKO_PUBLIC_URL: ${LINKO_PUBLIC_URL:-${CORS_ORIGIN:-http://localhost:3000}}
@@ -136,8 +165,37 @@ services:
       SCRAPING_DELAY_MS: ${SCRAPING_DELAY_MS:-1200}
       SCRAPING_TIMEOUT_MS: ${SCRAPING_TIMEOUT_MS:-10000}
       HTTP_CHECK_TIMEOUT_MS: ${HTTP_CHECK_TIMEOUT_MS:-8000}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      ADULT_CATEGORY: ${ADULT_CATEGORY:-🔞 Adulti}
       PRISMA_QUERY_ENGINE_LIBRARY: /app/node_modules/.prisma/client/libquery_engine-linux-musl-openssl-3.0.x.so.node
+      # Questo processo gira tutte le corsie TRANNE la sezione adulti (vedi worker-adult)
+      WATCH_ROLE: main
+    volumes:
+      - ./worker:/app   # node_modules incluso: Prisma usa binary musl pre-generati sull'host
+
+  # Worker dedicato alla sezione adulti (SimpCity + categoria 🔞 Adulti): corsia a parte
+  # con il suo rate limit, così quei controlli non restano in fila dietro tutte le altre
+  # fonti. All'avvio sincronizza subito l'intera sezione adulti. Stessa immagine del worker.
+  worker-adult:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+      target: prebuilt   # compilato: dopo una modifica lanciare scripts/build-prod.sh
+    restart: unless-stopped
+    networks: [linko-net]
+    security_opt:
+      - apparmor:unconfined
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *worker-env
+      WATCH_ROLE: adult
+      ADULT_WATCH_CONCURRENCY: ${ADULT_WATCH_CONCURRENCY:-4}
+      ADULT_SCRAPING_DELAY_MS: ${ADULT_SCRAPING_DELAY_MS:-2000}
     volumes:
       - ./worker:/app   # node_modules incluso: Prisma usa binary musl pre-generati sull'host
 

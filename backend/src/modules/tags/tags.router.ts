@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import * as service from './tags.service';
+import { revealFrom } from '../../lib/hidden-sections';
 
 export const tagsRouter = Router();
 
 // GET /api/v1/tags
 tagsRouter.get('/', async (req, res, next) => {
   try {
-    res.json(await service.listTags(req.user.id));
+    res.json(await service.listTags(req.user.id, revealFrom(req)));
   } catch (err) {
     next(err);
   }

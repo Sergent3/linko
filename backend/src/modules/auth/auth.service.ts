@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { prisma } from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { config } from '../../config';
-import type { RegisterDto, LoginDto } from './auth.schema';
+import type { RegisterDto, LoginDto, ChangePasswordDto } from './auth.schema';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -27,24 +27,30 @@ function generateAccessToken(userId: string): string {
   });
 }
 
-async function generateRefreshToken(userId: string): Promise<string> {
+async function generateRefreshToken(userId: string, userAgent?: string): Promise<string> {
   const raw = crypto.randomBytes(64).toString('hex');
   const tokenHash = hashToken(raw);
   const expiresAt = new Date();
   expiresAt.setDate(expiresAt.getDate() + config.JWT_REFRESH_EXPIRY_DAYS);
 
   await prisma.refreshToken.create({
-    data: { tokenHash, userId, expiresAt },
+    data: { tokenHash, userId, expiresAt, userAgent: userAgent?.slice(0, 300) || null, lastUsedAt: new Date() },
   });
 
   return raw;
+}
+
+/** Revoca immediata: fuori dalla finestra di tolleranza della rotazione (60 s). */
+function revokeNow() {
+  const now = new Date();
+  return { revokedAt: now, expiresAt: now };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Auth operations
 // ─────────────────────────────────────────────────────────────────────────────
 
-export async function register(dto: RegisterDto) {
+export async function register(dto: RegisterDto, userAgent?: string) {
   const existing = await prisma.user.findUnique({ where: { email: dto.email } });
   if (existing) throw new AppError(409, 'Email già registrata');
 
@@ -55,12 +61,12 @@ export async function register(dto: RegisterDto) {
   });
 
   const accessToken = generateAccessToken(user.id);
-  const refreshToken = await generateRefreshToken(user.id);
+  const refreshToken = await generateRefreshToken(user.id, userAgent);
 
   return { accessToken, refreshToken, user };
 }
 
-export async function login(dto: LoginDto) {
+export async function login(dto: LoginDto, userAgent?: string) {
   const user = await prisma.user.findUnique({ where: { email: dto.email } });
   if (!user) throw new AppError(401, 'Credenziali non valide');
 
@@ -70,7 +76,7 @@ export async function login(dto: LoginDto) {
   if (!user.isActive) throw new AppError(403, 'Account disattivato');
 
   const accessToken = generateAccessToken(user.id);
-  const refreshToken = await generateRefreshToken(user.id);
+  const refreshToken = await generateRefreshToken(user.id, userAgent);
 
   return {
     accessToken,
@@ -98,7 +104,8 @@ export async function refresh(rawToken: string) {
   }
 
   const accessToken = generateAccessToken(stored.userId);
-  const newRefreshToken = await generateRefreshToken(stored.userId);
+  // Il dispositivo passa di token in token: la nuova sessione eredita lo user agent
+  const newRefreshToken = await generateRefreshToken(stored.userId, stored.userAgent ?? undefined);
 
   return { accessToken, refreshToken: newRefreshToken };
 }
@@ -110,9 +117,68 @@ export async function logout(rawToken: string) {
   if (!stored) return; // idempotente
 
   // Scadenza immediata: il token di un logout non rientra nella finestra di rotazione
-  const now = new Date();
-  await prisma.refreshToken.update({
-    where: { id: stored.id },
-    data: { revokedAt: stored.revokedAt ?? now, expiresAt: now },
+  await prisma.refreshToken.update({ where: { id: stored.id }, data: revokeNow() });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Account: cambio password e gestione delle sessioni (refresh token attivi)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Cambia la password. Tutte le sessioni vengono revocate, tranne quella indicata
+ * da keepSessionToken (il refresh token che il client sta usando ora).
+ */
+export async function changePassword(userId: string, dto: ChangePasswordDto) {
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) throw new AppError(404, 'Utente non trovato');
+
+  const valid = await bcrypt.compare(dto.currentPassword, user.passwordHash);
+  if (!valid) throw new AppError(401, 'Password attuale non corretta');
+
+  const passwordHash = await bcrypt.hash(dto.newPassword, 12);
+  await prisma.$transaction([
+    prisma.user.update({ where: { id: userId }, data: { passwordHash } }),
+    prisma.refreshToken.updateMany({
+      where: {
+        userId,
+        revokedAt: null,
+        ...(dto.keepSessionToken && { tokenHash: { not: hashToken(dto.keepSessionToken) } }),
+      },
+      data: revokeNow(),
+    }),
+  ]);
+}
+
+export async function listSessions(userId: string, currentRawToken?: string) {
+  const tokens = await prisma.refreshToken.findMany({
+    where: { userId, revokedAt: null, expiresAt: { gt: new Date() } },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true, userAgent: true, createdAt: true, lastUsedAt: true, tokenHash: true },
   });
+  const currentHash = currentRawToken ? hashToken(currentRawToken) : null;
+  return tokens.map(({ tokenHash, ...t }) => ({
+    ...t,
+    current: currentHash !== null && tokenHash === currentHash,
+  }));
+}
+
+/** Revoca una sessione; idempotente e limitata ai token dell'utente. */
+export async function revokeSession(userId: string, sessionId: string) {
+  await prisma.refreshToken.updateMany({
+    where: { id: sessionId, userId, revokedAt: null },
+    data: revokeNow(),
+  });
+}
+
+/** Revoca tutte le sessioni tranne quella indicata dal refresh token corrente. */
+export async function revokeOtherSessions(userId: string, keepRawToken?: string) {
+  const result = await prisma.refreshToken.updateMany({
+    where: {
+      userId,
+      revokedAt: null,
+      ...(keepRawToken && { tokenHash: { not: hashToken(keepRawToken) } }),
+    },
+    data: revokeNow(),
+  });
+  return { revoked: result.count };
 }

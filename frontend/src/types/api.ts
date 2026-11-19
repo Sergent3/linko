@@ -39,6 +39,8 @@ export interface Bookmark {
   enrichStatus: EnrichStatus;
   folderId: string | null;
   folder?: Folder | null;
+  /** Segnalibro da cui è stato salvato (dagli aggiornamenti di una sua fonte) */
+  parentId?: string | null;
   deletedAt: string | null;
   createdAt: string;
   isRead: boolean;
@@ -48,16 +50,34 @@ export interface Bookmark {
 
 export interface BookmarkListResponse {
   data: Bookmark[];
-  meta: { page: number; limit: number; total: number; totalPages: number };
+  meta: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    /** Paginazione a cursore: id da ripassare come ?cursor=… (null = fine) */
+    nextCursor?: string | null;
+  };
 }
 
 export interface BookmarkFilters {
   page?: number;
   limit?: number;
+  cursor?: string;
   folderId?: string;
   tagId?: string;
   search?: string;
   enrichStatus?: EnrichStatus;
+}
+
+/** Sessione attiva (refresh token valido) dell'account */
+export interface SessionInfo {
+  id: string;
+  userAgent: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+  /** È la sessione di questo browser */
+  current: boolean;
 }
 
 export interface CreateBookmarkDto {
@@ -66,6 +86,14 @@ export interface CreateBookmarkDto {
   description?: string;
   folderId?: string;
   tags?: string[];
+}
+
+export interface UpdateBookmarkDto {
+  title?: string;
+  description?: string | null;
+  folderId?: string | null;
+  tags?: string[];
+  isRead?: boolean;
 }
 
 export interface ImportResult {
@@ -118,6 +146,8 @@ export interface ExtensionStatus {
   pollSeconds: number;
 }
 
+export type SourceType = 'SITE' | 'FORUM' | 'YOUTUBE';
+
 export interface WatchSource {
   id: string;
   name: string;
@@ -143,6 +173,11 @@ export interface WatchSource {
   bookmarkId: string | null;
   createdAt: string;
   unreadCount: number;
+  /** La categoria della fonte è esclusa dalla vista "Tutti" (solo nell'elenco delle fonti) */
+  hiddenFromAll?: boolean;
+  // Tipo per gli interruttori degli aggiornamenti; typeOff = tipo spento dall'utente
+  sourceType?: SourceType;
+  typeOff?: boolean;
 }
 
 export interface WatchItem {
@@ -150,6 +185,8 @@ export interface WatchItem {
   sourceId: string;
   url: string;
   title: string;
+  /** Traduzione italiana del titolo, se già fatta. */
+  titleIt: string | null;
   publishedAt: string | null;
   kind: 'NEW' | 'UPDATED';
   matchedTerms: string[];
@@ -157,7 +194,42 @@ export interface WatchItem {
   isHidden: boolean;
   savedBookmarkId: string | null;
   firstSeenAt: string;
+  /** Pubblicazione, se nota e non nel futuro, altrimenti scoperta: dà giorno e ordine nella lista. */
+  listedAt: string;
   source: { id: string; name: string; kind: 'SITE' | 'FORUM'; mode: 'AREA' | 'FEED' | 'THREAD'; delivery: WatchDelivery };
+  /** Copertina (og:image), cercata solo per gli elementi mostrati nella rivista. */
+  image?: string | null;
+  /** Quando è stata cercata la copertina, anche senza trovarla; null = mai. */
+  imageCheckedAt?: string | null;
+  /** Tag messi a mano selezionando una parola. */
+  tags?: ItemTag[];
+}
+
+export interface ItemTag { id: string; name: string }
+
+/** Chip di ricerca: un tag che cerca la sua parola in tutti gli aggiornamenti; tagged = articoli taggati a mano. */
+export interface SearchChip extends ItemTag { tagged: number }
+
+/** Scheda della rivista: l'elemento, quanti ne ha dati la sua fonte in 7 giorni e quanti suoi non letti ha il periodo. */
+export interface MagazineItem extends WatchItem { weekVolume: number; sourceFresh: number }
+
+export interface MagazineSection {
+  category: string | null;
+  /** Non letti del periodo nella categoria, e da quante fonti. */
+  total: number;
+  sources: number;
+  items: MagazineItem[];
+}
+
+/** Argomento (categoria) della rivista, con i non letti del periodo; hiddenFromAll = non compare nella rivista intera. */
+export interface MagazineTopic { category: string | null; total: number; hiddenFromAll: boolean }
+
+/** search: solo con una ricerca (q); complete = i risultati contengono tutte le parole. */
+export interface MagazineResponse {
+  days: number;
+  topics: MagazineTopic[];
+  sections: MagazineSection[];
+  search?: { complete: boolean; terms: string[][]; concepts: string[][] };
 }
 
 /** Contenuto di un elemento per l'anteprima (HTML già ripulito dal backend). */
@@ -172,7 +244,11 @@ export interface WatchItemContent {
 
 export interface WatchItemListResponse {
   data: WatchItem[];
-  meta: { page: number; limit: number; total: number; totalPages: number };
+  meta: {
+    page: number; limit: number; total: number; totalPages: number;
+    /** Solo con la ricerca: complete = i risultati contengono tutte le parole; terms = radici cercate. */
+    search?: { complete: boolean; terms: string[][]; concepts: string[][] };
+  };
 }
 
 export interface ExtractedItem {
