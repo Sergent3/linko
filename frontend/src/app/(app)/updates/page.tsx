@@ -1475,9 +1475,17 @@ export default function UpdatesPage() {
 
   /** Cerca il contenuto di un articolo tra tutti gli altri: azzera lo scope e usa il
    *  titolo (prima parte, senza il nome del sito) come query, con espansione concetti. */
-  function searchSimilar(it: WatchItem) {
-    const base = (it.titleIt || it.title || '').trim();
-    const q = (base.split(/\s[|\-–—]\s/)[0].trim() || base).slice(0, 120);
+  async function searchSimilar(it: WatchItem) {
+    // Il soggetto dell'articolo (dai concetti del titolo), non il titolo intero: due articoli
+    // non hanno lo stesso titolo, ma possono trattare lo stesso tema.
+    let q = '';
+    try {
+      q = (await watchApi.itemSubject(it.id)).q?.trim() ?? '';
+    } catch { /* soggetto non disponibile: si ripiega sul titolo */ }
+    if (!q) {
+      const base = (it.titleIt || it.title || '').trim();
+      q = (base.split(/\s[|\-–—]\s/)[0].trim() || base).slice(0, 120);
+    }
     if (!q) return;
     setPreviewId(null);
     setActiveSource(null);

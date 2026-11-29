@@ -479,6 +479,9 @@ export const watchApi = {
   /** Post o articolo da leggere nell'anteprima. */
   itemContent: (id: string) => request<WatchItemContent>(`/watch/items/${id}/content`),
 
+  /** "Cerca simili": il soggetto dell'articolo da cercare tra gli altri aggiornamenti. */
+  itemSubject: (id: string) => request<{ q: string | null; title: string }>(`/watch/items/${id}/subject`),
+
   magazine: (opts: { days?: number; limit?: number; perSource?: number; category?: string; order?: 'rare' | 'busy' | 'recent'; q?: string; qAlt?: string; tagId?: string } = {}) => {
     const params = new URLSearchParams();
     Object.entries(opts).forEach(([k, v]) => { if (v !== undefined) params.set(k, String(v)); });

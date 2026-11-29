@@ -46,6 +46,18 @@ const NO_CATEGORY = '-';
 // Ricerca nella rivista intera: più schede per fonte, così una fonte con tanti risultati riempie la sezione
 const SEARCH_PER_SOURCE = 4;
 const SEARCH_DEBOUNCE_MS = 450;
+// Una fonte resta "Nuova" per una settimana dalla sua aggiunta
+const NEW_SOURCE_MS = 7 * 24 * 60 * 60 * 1000;
+function isNewSource(createdAt: string | undefined): boolean {
+  if (!createdAt) return false;
+  const t = new Date(createdAt).getTime();
+  return Number.isFinite(t) && Date.now() - t < NEW_SOURCE_MS;
+}
+
+/** Frase da cercare tra gli altri articoli: il titolo (tradotto se c'è) fino al primo separatore. */
+function similarPhrase(item: WatchItem): string {
+  return (item.titleIt || item.title || '').split(/\s[|\-–—]\s/)[0].trim().slice(0, 120);
+}
 
 /** Indirizzo della rivista con argomento e ricerca (Indietro torna alla vista precedente). */
 function magazineUrl(cat: string | null, q: string | null, tag?: ItemTag | null): string {
@@ -271,9 +283,11 @@ interface CardProps {
   onUntag: (item: MagazineItem, tagId: string) => void;
   /** Clic sul nome della fonte: tutti i suoi articoli (assente nella vista della fonte stessa). */
   onSource?: (item: MagazineItem) => void;
+  /** La fonte è stata aggiunta da meno di una settimana. */
+  isNew?: boolean;
 }
 
-function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead, onSave, onHide, onSummary, onOpenTag, onUntag, onSource }: CardProps) {
+function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead, onSave, onHide, onSummary, onOpenTag, onUntag, onSource, isNew }: CardProps) {
   const [image, ref, imageFailed] = useCover(item);
   // Altri non letti della stessa fonte nel periodo
   const others = Math.max(0, item.sourceFresh - 1);
@@ -307,6 +321,7 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
           {onSource
             ? <button type="button" className="mag-source-link truncate" onClick={() => onSource(item)} title={`Tutti gli articoli di ${item.source.name}`}>{item.source.name}</button>
             : <span className="truncate">{item.source.name}</span>}
+          {isNew && <span className="badge badge-new shrink-0" title="Fonte aggiunta di recente">Nuova</span>}
           <span className="mag-dot" aria-hidden="true">·</span>
           <time dateTime={item.listedAt} className={`mag-time is-${time.fresh}`} title={timeTitle(item)}>
             {time.fresh === 'new' && <span className="mag-new-dot" aria-hidden="true" />}
@@ -719,6 +734,30 @@ export default function MagazinePage() {
   // Fonti dell'utente (con i non letti), per l'indice dei siti della categoria
   useEffect(() => { watchApi.sources().then(setAllSources).catch(() => { /* indice siti non disponibile */ }); }, []);
 
+  // Fonti aggiunte da meno di una settimana: le loro schede mostrano il badge "Nuova"
+  const newSourceIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of allSources) if (isNewSource(s.createdAt)) set.add(s.id);
+    return set;
+  }, [allSources]);
+
+  /** "Cerca simili": cerca il soggetto dell'articolo (non il titolo intero) tra tutti gli altri. */
+  const searchSimilar = useCallback(async (it: WatchItem) => {
+    let phrase = '';
+    try { phrase = (await watchApi.itemSubject(it.id)).q?.trim() ?? ''; }
+    catch { /* soggetto non disponibile: si ripiega sul titolo */ }
+    if (!phrase) phrase = similarPhrase(it);
+    if (!phrase) return;
+    setPreview(null);
+    setTag(null);
+    setSections(null);
+    setQuery(phrase);
+    setTopic(null);
+    window.history.pushState(null, '', magazineUrl(null, phrase));
+    setQ(phrase);
+    window.scrollTo({ top: 0 });
+  }, []);
+
   // Siti con aggiornamenti (non letti) nella categoria scelta, più carichi prima. Solo con una
   // categoria specifica aperta (non in «Tutti», non durante una ricerca o la vista di una fonte).
   const catSites = useMemo(() => {
@@ -1094,6 +1133,7 @@ export default function MagazinePage() {
                       onOpenTag={pickChip}
                       onUntag={untag}
                       onSource={openSource}
+                      isNew={newSourceIds.has(item.sourceId)}
                     />
                   ))}
                 </div>
@@ -1106,6 +1146,7 @@ export default function MagazinePage() {
                     <header className="mag-group-head">
                       <Favicon site={siteOf(first.url)} />
                       <h3>{first.source.name}</h3>
+                      {newSourceIds.has(g.sourceId) && <span className="badge badge-new shrink-0" title="Fonte aggiunta di recente">Nuova</span>}
                       <span className="mag-count">
                         {first.sourceFresh} {countWord} · {first.weekVolume} in 7 giorni
                       </span>
@@ -1128,6 +1169,7 @@ export default function MagazinePage() {
                       onOpenTag={pickChip}
                       onUntag={untag}
                       onSource={openSource}
+                      isNew={newSourceIds.has(item.sourceId)}
                         />
                       ))}
                     </div>
@@ -1163,6 +1205,7 @@ export default function MagazinePage() {
                       onOpenTag={pickChip}
                       onUntag={untag}
                       onSource={openSource}
+                      isNew={newSourceIds.has(item.sourceId)}
                     />
                   ))}
                 </div>
@@ -1187,6 +1230,7 @@ export default function MagazinePage() {
           onClose={() => setPreview(null)}
           onSave={save}
           onMarkUnread={(it) => { setRead(it, false); setPreview(null); }}
+          onSearchSimilar={searchSimilar}
         />
       )}
 

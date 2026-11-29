@@ -15,7 +15,7 @@ import { cleanUserAgent, CookieInputError, domainOf, parseCookieInput, type Pars
 import { sanitizeContent } from './content';
 import { forgetFailures, handedOff } from '../extension/extension.service';
 import { bestTier, findMatches, hasQuotes } from './search';
-import { expandQuery } from './search-expand';
+import { expandQuery, articleSubject } from './search-expand';
 import { packSummary, plainText, summarize, summarizeBrief, unpackSummary } from './summary';
 import { publicImage, rewriteOnionImages } from '../../lib/onion-image';
 import { TAG_SELECT, chipSearch, flatTags, listSearchChips } from './item-tags';
@@ -727,6 +727,18 @@ export async function saveTitleTranslations(userId: string, pairs: TitleTranslat
 export async function getItem(id: string, userId: string) {
   const item = await assertItem(id, userId);
   return { id: item.id, url: item.url, title: item.title, sourceId: item.sourceId };
+}
+
+/**
+ * "Cerca simili": il soggetto dell'articolo da dare alla ricerca, così si trovano gli altri
+ * articoli sullo stesso tema (non il titolo identico, che è unico). Dal titolo e dalla sua
+ * traduzione, perché il soggetto può essere nominato in una lingua sola.
+ */
+export async function itemSubject(id: string, userId: string) {
+  const item = await assertItem(id, userId);
+  const text = [item.title, item.titleIt].filter(Boolean).join(' . ');
+  const q = await articleSubject(text);
+  return { q, title: item.title };
 }
 
 export async function updateItem(id: string, dto: UpdateItemDto, userId: string) {

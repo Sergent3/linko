@@ -237,6 +237,13 @@ watchRouter.get('/items/:id/content', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// "Cerca simili": il soggetto dell'articolo da passare alla ricerca degli altri aggiornamenti
+watchRouter.get('/items/:id/subject', async (req, res, next) => {
+  try {
+    res.json(await service.itemSubject(req.params.id, req.user.id));
+  } catch (err) { next(err); }
+});
+
 watchRouter.post('/items/:id/summary', async (req, res, next) => {
   try {
     res.json(await service.itemSummary(req.params.id, req.user.id, summarySchema.parse(req.body ?? {})));

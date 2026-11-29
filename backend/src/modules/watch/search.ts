@@ -74,6 +74,19 @@ export function searchTerms(q: string): string[] {
   return [...new Set([...phrases, ...picked.map(stem)])].slice(0, MAX_TERMS);
 }
 
+/**
+ * Parole chiave di un testo (non vuote, senza doppioni), dalla più lunga: usate per cercare il
+ * tema di un articolo quando i concetti del modello non sono disponibili. Niente radici: restano
+ * le parole intere, così la ricerca successiva può riespanderle.
+ */
+export function keywords(text: string, max = 2): string[] {
+  const seen = new Set<string>();
+  return words(joinCode(plainQuotes(text).toLowerCase()))
+    .filter((w) => w.length >= 2 && !STOPWORDS.has(w) && !seen.has(w) && !!seen.add(w))
+    .sort((a, b) => b.length - a.length)
+    .slice(0, max);
+}
+
 const escapeRegex = (s: string) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
 
 /**
