@@ -435,7 +435,9 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
           data: { paper, imageCheckedAt: now },
         })];
       }),
-      prisma.watchItem.updateMany({ where: { sourceId, key: { in: [...existing.keys()] } }, data: { lastSeenAt: now } }),
+      // Niente più "timbro" di lastSeenAt su tutti gli item a ogni check: il campo non viene mai
+      // letto (l'handoff usa ExtensionToken.lastSeenAt) ed era il driver principale delle scritture
+      // su un disco lento. Se un giorno servirà per potare gli item spariti dal feed, si rivaluta.
       prisma.watchSource.update({
         where: { id: sourceId },
         data: {
