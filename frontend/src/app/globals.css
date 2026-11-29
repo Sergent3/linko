@@ -1239,6 +1239,10 @@ h1, h2, h3 { text-wrap: balance; }
   .mag-index .pill:hover { background: var(--surface-hover); }
   .mag-index .pill[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: #fff; }
   .mag-index .pill.is-quiet { opacity: 0.45; background: transparent; border-style: dashed; }
+  /* Indice dei siti con aggiornamenti nella categoria scelta: allineato come gli argomenti, poco sotto */
+  .mag-site-index { max-width: 1600px; margin: 2px auto 0; padding: 0 16px 6px; }
+  .mag-site-index .pill { height: 28px; font-size: 12px; }
+  .mag-site-index .favicon { width: 15px; height: 15px; }
   .mag-pill-count {
     min-width: 18px; padding: 0 5px; border-radius: 9px; text-align: center;
     font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 18px;

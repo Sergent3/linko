@@ -54,6 +54,7 @@ export default function SelectionTagger() {
   const [pick, setPick] = useState<Pick | null>(null);
   const [busy, setBusy] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const raf = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     // Dopo una breve pausa: durante il trascinamento la selezione cambia di continuo
@@ -61,15 +62,22 @@ export default function SelectionTagger() {
       clearTimeout(timer.current);
       timer.current = setTimeout(() => setPick(currentPick()), 180);
     };
-    const hide = () => setPick(null);
+    // Scorrendo o ridimensionando NON nascondiamo il pulsante: lo riposizioniamo sulla selezione.
+    // (Su telefono la comparsa della selezione fa spesso scrollare di poco la pagina: nasconderlo
+    //  lo rendeva di fatto inutilizzabile.) Se la selezione sparisce davvero, currentPick dà null.
+    const reposition = () => {
+      if (raf.current) return;
+      raf.current = requestAnimationFrame(() => { raf.current = undefined; setPick(currentPick()); });
+    };
     document.addEventListener('selectionchange', update);
-    window.addEventListener('scroll', hide, true);
-    window.addEventListener('resize', hide);
+    window.addEventListener('scroll', reposition, true);
+    window.addEventListener('resize', reposition);
     return () => {
       clearTimeout(timer.current);
+      if (raf.current) cancelAnimationFrame(raf.current);
       document.removeEventListener('selectionchange', update);
-      window.removeEventListener('scroll', hide, true);
-      window.removeEventListener('resize', hide);
+      window.removeEventListener('scroll', reposition, true);
+      window.removeEventListener('resize', reposition);
     };
   }, []);
 

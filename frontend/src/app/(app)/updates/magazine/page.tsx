@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileText, LayoutList, MonitorSmartphone, RefreshCw, Search, X } from 'lucide-react';
 import ItemPreview from '@/components/updates/ItemPreview';
 import SearchChips, { ItemTags } from '@/components/updates/SearchChips';
@@ -11,7 +12,7 @@ import { useUI } from '@/components/ui/UIProvider';
 import { watchApi } from '@/lib/api';
 import { translateTexts, withEnglish } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
-import type { ItemTag, MagazineItem, MagazineResponse, MagazineSection, MagazineTopic, WatchItem } from '@/types/api';
+import type { ItemTag, MagazineItem, MagazineResponse, MagazineSection, MagazineTopic, WatchItem, WatchSource } from '@/types/api';
 
 /* Rivista degli aggiornamenti: pochi elementi per fonte, divisi per categoria. Nella rivista intera
  * le novità più recenti per prime; nell'argomento aperto le fonti in ordine di volume (rare o grandi prima).
@@ -363,6 +364,9 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
 
 export default function MagazinePage() {
   const ui = useUI();
+  const router = useRouter();
+  // Elenco fonti (con i non letti) per mostrare, nella categoria scelta, i siti che hanno aggiornamenti
+  const [allSources, setAllSources] = useState<WatchSource[]>([]);
   const [days, setDays] = useState<number | null>(null);
   const [sections, setSections] = useState<MagazineSection[] | null>(null);
   const [error, setError] = useState('');
@@ -645,6 +649,24 @@ export default function MagazinePage() {
     setSrcId(item.sourceId);
   }
 
+  // Apertura di una fonte dall'indice dei siti (senza una scheda di partenza)
+  function openSourceById(sourceId: string) {
+    srcFrom.current = null;
+    srcBack.current = { y: window.scrollY, itemId: '' };
+    const url = new URL(window.location.href);
+    url.searchParams.set('src', sourceId);
+    window.history.pushState(null, '', url.pathname + url.search);
+    srcPushed.current = true;
+    setPreview(null);
+    setSrcId(sourceId);
+  }
+
+  /** Clic su un sito dell'indice: se ha una sola fonte la apre nella rivista, altrimenti va alla lista filtrata. */
+  function openSite(site: string, sourceIds: string[]) {
+    if (sourceIds.length === 1) openSourceById(sourceIds[0]);
+    else router.push(`/updates?site=${encodeURIComponent(site)}`);
+  }
+
   function closeSource() {
     // Arrivati qui da una scheda: si torna indietro nella cronologia; da un indirizzo diretto, si toglie ?src
     if (srcPushed.current) { window.history.back(); return; }
@@ -693,6 +715,25 @@ export default function MagazinePage() {
       }
     }));
   }, [srcId, loadSource]);
+
+  // Fonti dell'utente (con i non letti), per l'indice dei siti della categoria
+  useEffect(() => { watchApi.sources().then(setAllSources).catch(() => { /* indice siti non disponibile */ }); }, []);
+
+  // Siti con aggiornamenti (non letti) nella categoria scelta, più carichi prima. Solo con una
+  // categoria specifica aperta (non in «Tutti», non durante una ricerca o la vista di una fonte).
+  const catSites = useMemo(() => {
+    if (srcId || q || topic == null) return [];
+    const bySite = new Map<string, { site: string; unread: number; ids: string[] }>();
+    for (const s of allSources) {
+      if (s.unreadCount <= 0 || keyOf(s.category) !== topic) continue;
+      const site = siteOf(s.url);
+      const g = bySite.get(site) ?? { site, unread: 0, ids: [] };
+      g.unread += s.unreadCount;
+      g.ids.push(s.id);
+      bySite.set(site, g);
+    }
+    return [...bySite.values()].sort((a, b) => b.unread - a.unread);
+  }, [allSources, topic, srcId, q]);
 
   // Il tag tolto da una scheda arriva anche come evento (ITEM_UNTAGGED_EVENT): qui non serve altro
   const untag = () => {};
@@ -890,6 +931,25 @@ export default function MagazinePage() {
         </div>
         {!srcId && <SearchChips active={tag?.id ?? null} onPick={pickChip} />}
         {!srcId && topics.length > 1 && <TopicIndex topics={topics} topic={topic} onChoose={chooseTopic} searching={!!q} />}
+        {/* Nella categoria scelta: i siti che hanno aggiornamenti; un tocco va dritto ai loro articoli */}
+        {catSites.length > 0 && (
+          <nav className="mag-index mag-site-index" aria-label="Siti con aggiornamenti">
+            {catSites.map((g) => (
+              <button
+                key={g.site}
+                type="button"
+                className="pill"
+                onClick={() => openSite(g.site, g.ids)}
+                title={`Vai agli aggiornamenti di ${g.site}`}
+                translate="no"
+              >
+                <Favicon site={g.site} />
+                <span className="truncate" style={{ maxWidth: '12rem' }}>{g.site}</span>
+                <span className="mag-pill-count">{g.unread}</span>
+              </button>
+            ))}
+          </nav>
+        )}
       </div>
 
       <main className="mag">

@@ -8,6 +8,7 @@ import { OPEN_PALETTE_EVENT } from '@/components/layout/AppHeader';
 import { useUI } from '@/components/ui/UIProvider';
 import { bookmarks as bookmarksApi, watchApi } from '@/lib/api';
 import { useViewerAvailable, viewerBookmarkHref } from '@/lib/viewer';
+import { rememberViewerReturn } from '@/lib/viewer-return';
 import type { Bookmark, Folder, WatchItem } from '@/types/api';
 
 interface Props {
@@ -255,6 +256,7 @@ export default function CommandPalette({ bookmarks, folders, onSelectFolder, onS
                       onClick={(e) => {
                         e.stopPropagation();
                         close();
+                        rememberViewerReturn('/bookmarks');
                         window.location.href = viewerBookmarkHref(b.id);
                       }}
                     >

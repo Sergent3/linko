@@ -147,19 +147,20 @@ async function chat(messages: { role: string; content: string }[], maxTokens = 1
 
 const BRIEF_SYSTEM = [
   'Sei un assistente che scrive sempre e solo in italiano.',
-  'In una o due frasi brevi dici di cosa tratta l\'articolo: l\'argomento e il punto principale, così che il lettore capisca subito se gli interessa.',
+  'In due o tre frasi dici di cosa tratta l\'articolo: l\'argomento, il punto principale e un dettaglio o dato rilevante, così che il lettore capisca subito se gli interessa e cosa ci troverà.',
+  'Resta un riassunto breve e scorrevole, non un elenco di tutti i punti.',
   'Qualunque sia la lingua dell\'articolo, rispondi in italiano. Niente elenco, niente formule come "l\'articolo parla di": vai diretto al contenuto.',
 ].join(' ');
-const BRIEF_REMINDER = 'Ora scrivi in italiano, in una o due frasi, di cosa tratta.';
+const BRIEF_REMINDER = 'Ora scrivi in italiano, in due o tre frasi, di cosa tratta e qual è il punto principale.';
 
 /** Ripulisce il brief: niente elenchi/grassetto, una riga sola, lunghezza contenuta. */
 function cleanBrief(answer: string): string {
   return answer
     .split('\n').map((l) => l.trim().replace(/^([-*•·]|\d+[.)])\s+/, '')).filter(Boolean).join(' ')
-    .replace(/\*\*/g, '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    .replace(/\*\*/g, '').replace(/\s+/g, ' ').trim().slice(0, 700);
 }
 
-/** Riassunto brevissimo "di cosa tratta" (1-2 frasi). Più corto ed economico di summarize(). */
+/** Riassunto breve "di cosa tratta" (2-3 frasi). Più corto ed economico di summarize(). */
 export async function summarizeBrief(title: string, text: string): Promise<string> {
   if (!config.DEEPSEEK_API_KEY) throw new AppError(503, 'Riassunto non disponibile: manca DEEPSEEK_API_KEY nel server');
   const body = clampText(text);
@@ -167,13 +168,13 @@ export async function summarizeBrief(title: string, text: string): Promise<strin
   let brief = cleanBrief(await chat([
     { role: 'system', content: BRIEF_SYSTEM },
     { role: 'user', content: `Titolo: ${title}\n\n${body}\n\n---\n${BRIEF_REMINDER}` },
-  ], 220));
+  ], 400));
   if (!brief) throw new AppError(502, 'DeepSeek ha risposto senza riassunto');
   if (!looksItalian(brief)) {
     const translated = cleanBrief(await chat([
-      { role: 'system', content: 'Traduci in italiano, in una o due frasi. Rispondi solo con la traduzione.' },
+      { role: 'system', content: 'Traduci in italiano, nelle stesse frasi. Rispondi solo con la traduzione.' },
       { role: 'user', content: brief },
-    ], 220).catch(() => ''));
+    ], 400).catch(() => ''));
     if (translated) brief = translated;
   }
   return brief;

@@ -505,8 +505,10 @@ export async function listItems(dto: ListItemsDto, userId: string, revealHidden 
       select: { id: true },
     })).map((r) => r.id);
     const tier = bestTier(match.ids, inScope);
-    // Chip: solo gli articoli con la parola (non quelli "più vicini") più i taggati a mano
-    const ids = chip ? [...new Set([...(tier.complete ? tier.ids : []), ...chip.tagged])] : tier.ids;
+    // Chip: gli articoli che corrispondono al tag (anche parziali, es. tag di più parole dove nessun
+    // titolo le ha tutte) più quelli taggati a mano. Senza il fallback una chip multi-parola non
+    // trovava nulla a parte gli articoli già taggati.
+    const ids = chip ? [...new Set([...tier.ids, ...chip.tagged])] : tier.ids;
     where = { ...base, id: { in: ids } };
     search = { complete: tier.complete || !!chip, terms: match.terms, concepts: concepts ?? [] };
   }
@@ -582,8 +584,8 @@ export async function magazine(dto: MagazineDto, userId: string, revealHidden = 
       SELECT id, "sourceId" FROM "WatchItem" WHERE ${inPeriod} AND id = ANY(${candidates}::text[])`);
     const tagged = new Set(chip?.tagged ?? []);
     const tier = bestTier(match.ids, found.map((r) => r.id).filter((id) => match.ids.has(id)));
-    // Chip: solo gli articoli con la parola (non quelli "più vicini") più i taggati a mano
-    const kept = new Set([...(chip && !tier.complete ? [] : tier.ids), ...found.map((r) => r.id).filter((id) => tagged.has(id))]);
+    // Chip: gli articoli che corrispondono al tag (anche parziali) più i taggati a mano; vedi listItems.
+    const kept = new Set([...tier.ids, ...found.map((r) => r.id).filter((id) => tagged.has(id))]);
     // Risultati per fonte: diventano i conteggi della rivista al posto dei non letti
     const hits = new Map<string, number>();
     for (const r of found) if (kept.has(r.id)) hits.set(r.sourceId, (hits.get(r.sourceId) ?? 0) + 1);

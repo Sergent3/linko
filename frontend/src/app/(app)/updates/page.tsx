@@ -19,6 +19,7 @@ import { CREDENTIALS_CHANGED_EVENT, WATCH_UNREAD_EVENT } from '@/components/layo
 import { useUI } from '@/components/ui/UIProvider';
 import { bookmarks as bookmarksApi, folders as foldersApi, watchApi } from '@/lib/api';
 import { useViewerAvailable, viewerItemHref, viewerSourceHref } from '@/lib/viewer';
+import { rememberViewerReturn } from '@/lib/viewer-return';
 import { groupItems, type ItemGroup } from '@/lib/group-items';
 import { translateTexts, withEnglish } from '@/lib/translate';
 import {
@@ -369,6 +370,8 @@ export default function UpdatesPage() {
   const [searchQ, setSearchQ] = useState('');
   // Chip di ricerca aperta (tag): al posto della frase cerca la parola del tag + gli articoli taggati
   const [activeTag, setActiveTag] = useState<ItemTag | null>(null);
+  // Panoramica dei siti con aggiornamenti (vista di salto rapido in cima alla timeline)
+  const [overviewOpen, setOverviewOpen] = useState(true);
   // Nessun risultato con tutte le parole: si mostrano quelli con la maggior parte
   const [searchPartial, setSearchPartial] = useState(false);
   const [searchConcepts, setSearchConcepts] = useState<string[][]>([]);
@@ -998,6 +1001,21 @@ export default function UpdatesPage() {
   const hasCategories = sections.some((sec) => sec.category !== null);
   const categoryNames = sections.flatMap((sec) => (sec.category ? [sec.category] : []));
 
+  // Panoramica: per categoria, i soli siti che hanno aggiornamenti non letti (più numerosi prima).
+  // È un riepilogo di sola lettura con salto rapido: non altera i filtri né l'albero delle Fonti.
+  const overview = useMemo(
+    () => sections
+      .map((sec) => ({
+        key: sec.category ?? NO_CATEGORY,
+        label: sec.category ?? 'Senza categoria',
+        unread: sec.unread,
+        sites: sec.groups.filter((g) => g.unread > 0).sort((a, b) => b.unread - a.unread),
+      }))
+      .filter((sec) => sec.sites.length > 0),
+    [sections],
+  );
+  const overviewTotal = overview.reduce((n, sec) => n + sec.sites.length, 0);
+
   // Ricerca nella colonna Fonti: per nome, indirizzo, sito o categoria
   const query = fold(sourceQuery.trim());
   const visibleSections = useMemo(() => {
@@ -1470,7 +1488,7 @@ export default function UpdatesPage() {
         const target = previewItem ?? (row ? row.item ?? groupTarget(row.group) : null);
         if (!target || !viewerAvailable) return;
         e.preventDefault();
-        setRead(target, true).finally(() => { window.location.href = viewerItemHref(target.id, pageHref(target.id)); });
+        { const back = pageHref(target.id); rememberViewerReturn(back); setRead(target, true).finally(() => { window.location.href = viewerItemHref(target.id, back); }); }
         break;
       }
       case 'm':
@@ -1845,8 +1863,9 @@ export default function UpdatesPage() {
             {!it.isRead && <span className="sr-only">Non letto: </span>}
             <KindIcon item={it} />
             {it.title}
-            {titleTr(it.title)}
           </a>
+          {/* Fuori dal link: il titolo può essere troncato a una riga, la traduzione no */}
+          {titleTr(it.title)}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5 text-xs text-fg-faint">
             {!nested && <>
               {activeSource === it.sourceId
@@ -1947,8 +1966,8 @@ export default function UpdatesPage() {
               {g.thread && <MessagesSquare size={13} className="inline mr-1.5 -mt-0.5 text-fg-faint" aria-hidden="true" />}
               {!g.digest && !g.thread && <KindIcon item={target} />}
               {g.title}
-              {!g.digest && titleTr(g.title)}
             </a>
+            {!g.digest && titleTr(g.title)}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5 text-xs text-fg-faint">
               <button
                 type="button"
@@ -2452,6 +2471,60 @@ export default function UpdatesPage() {
             )}
           </div>
           <SearchChips active={activeTag?.id ?? null} onPick={openChip} />
+          {/* Panoramica dei siti con aggiornamenti, per categoria: solo al livello "tutti" (nessun
+              filtro attivo), così non duplica il contesto quando si sta già guardando qualcosa. */}
+          {!activeSource && !activeSite && !activeCategory && !scopeCategory && !activeTag && !searchQ && overview.length > 0 && (
+            <div className="card px-3 py-3 mb-4">
+              <button
+                type="button"
+                className="flex items-center gap-2 w-full text-left"
+                style={{ border: 'none', background: 'none', font: 'inherit', color: 'inherit', cursor: 'pointer', padding: 0 }}
+                onClick={() => setOverviewOpen((v) => !v)}
+                aria-expanded={overviewOpen}
+              >
+                {overviewOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                <span className="text-xs font-semibold uppercase tracking-wider">Siti con aggiornamenti</span>
+                <span className="badge badge-soft">{overviewTotal}</span>
+              </button>
+              {overviewOpen && (
+                <div className="mt-3 flex flex-col gap-3">
+                  {overview.map((sec) => (
+                    <div key={sec.key}>
+                      {hasCategories && (
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-1.5 mb-1.5 text-fg-muted"
+                          style={{ border: 'none', background: 'none', font: 'inherit', cursor: 'pointer', padding: 0 }}
+                          onClick={() => selectCategory(sec.key)}
+                          title={`Tutti gli aggiornamenti di ${sec.label}`}
+                        >
+                          <span className="text-xs font-semibold uppercase tracking-wider">{sec.label}</span>
+                          <span className="badge badge-soft">{sec.unread}</span>
+                        </button>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        {sec.sites.map((g) => (
+                          <button
+                            key={g.site}
+                            type="button"
+                            className="pill"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => selectSite(g.site)}
+                            title={`Vai agli aggiornamenti di ${g.site}`}
+                            translate="no"
+                          >
+                            <SiteIcon site={g.site} />
+                            <span className="truncate" style={{ maxWidth: '12rem' }}>{g.site}</span>
+                            <span className="badge badge-soft">{g.unread}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {activeTag && !loading && (
             <p className="text-xs text-fg-muted mx-1 -mt-1 mb-3" role="status">
               {total === 0 ? 'Nessun articolo' : total === 1 ? '1 articolo' : `${total} articoli`} con «{activeTag.name}» o col tag #{activeTag.name} {searchScope === 'in tutti gli aggiornamenti' ? 'in tutte le fonti' : searchScope}
