@@ -14,6 +14,8 @@ import { ITEM_TAGGED_EVENT, OPEN_CHIP_EVENT, type ItemTaggedDetail } from '@/com
 import type { ItemTag, SimilarItem, WatchItem, WatchItemContent } from '@/types/api';
 
 const fmtDate = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+// Data compatta per la lista degli articoli simili
+const fmtShort = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', year: 'numeric' });
 
 // Contenuti già scaricati in questa sessione: tornare su un elemento è immediato
 const cache = new Map<string, WatchItemContent>();
@@ -306,7 +308,9 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             )}
             {similar && similar.length > 0 && (
               <ul className="item-similar-list">
-                {similar.map((s) => (
+                {similar.map((s) => {
+                  const date = s.publishedAt ?? s.listedAt ?? s.firstSeenAt;
+                  return (
                   <li key={s.id}>
                     <a
                       href={s.url}
@@ -321,10 +325,14 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
                       }}
                     >
                       <span className="item-similar-title">{s.titleIt || similarTitles.get(s.id) || s.title}</span>
-                      <span className="item-similar-src">{s.source.name}</span>
+                      <span className="item-similar-src">
+                        {s.source.name}
+                        {date && <> · <time dateTime={date}>{fmtShort.format(new Date(date))}</time></>}
+                      </span>
                     </a>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             )}
           </section>
