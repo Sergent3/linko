@@ -288,6 +288,20 @@ h1, h2, h3 { text-wrap: balance; }
     justify-content: center;
   }
   .badge-soft { background: var(--accent-soft); color: var(--accent-text); }
+  .badge-new {
+    background: #16a34a;
+    color: #fff;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    font-size: 9px;
+    height: 16px;
+    padding: 0 5px;
+  }
+  :root[data-theme="dark"] .badge-new,
+  :root:not([data-theme="light"]) .badge-new { background: #22c55e; color: #052e16; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .badge-new { background: #22c55e; color: #052e16; }
+  }
 
   .chip {
     display: inline-flex;

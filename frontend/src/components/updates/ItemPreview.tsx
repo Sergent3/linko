@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { BookmarkPlus, Circle, ExternalLink, Languages, MonitorSmartphone, RefreshCw, Sparkles, X } from 'lucide-react';
+import { BookmarkPlus, Circle, ExternalLink, Languages, MonitorSmartphone, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import { watchApi } from '@/lib/api';
 import { translateHtml, translateTexts } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
@@ -33,6 +33,8 @@ interface Props {
   onClose: () => void;
   onSave: (item: WatchItem) => void;
   onMarkUnread: (item: WatchItem) => void;
+  /** Cerca il contenuto di questo articolo tra tutti gli altri aggiornamenti. */
+  onSearchSimilar?: (item: WatchItem) => void;
 }
 
 /**
@@ -45,7 +47,7 @@ function backHere(): string {
   return typeof window === 'undefined' ? '/updates' : window.location.pathname + window.location.search;
 }
 
-export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkUnread }: Props) {
+export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkUnread, onSearchSimilar }: Props) {
   const viewerAvailable = useViewerAvailable();
   const [content, setContent] = useState<WatchItemContent | null>(cache.get(item.id) ?? null);
   const [error, setError] = useState('');
@@ -196,6 +198,11 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
         {!item.savedBookmarkId && (
           <button type="button" className="icon-btn" onClick={() => onSave(item)} aria-label="Salva tra i segnalibri" title="Salva tra i segnalibri (s)">
             <BookmarkPlus size={16} aria-hidden="true" />
+          </button>
+        )}
+        {onSearchSimilar && (
+          <button type="button" className="icon-btn" onClick={() => onSearchSimilar(item)} aria-label="Cerca articoli simili" title="Cerca il contenuto di questo articolo tra gli altri">
+            <Search size={16} aria-hidden="true" />
           </button>
         )}
         <button type="button" className="icon-btn" onClick={() => onMarkUnread(item)} aria-label="Segna come non letto" title="Segna come non letto (m)">

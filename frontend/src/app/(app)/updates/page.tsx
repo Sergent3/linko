@@ -188,6 +188,14 @@ function siteOf(url: string): string {
   try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ''); } catch { return url; }
 }
 
+/** Una fonte è "nuova" per una settimana dalla creazione. */
+const NEW_SOURCE_MS = 7 * 24 * 60 * 60 * 1000;
+function isNewSource(createdAt: string | undefined): boolean {
+  if (!createdAt) return false;
+  const t = new Date(createdAt).getTime();
+  return Number.isFinite(t) && Date.now() - t < NEW_SOURCE_MS;
+}
+
 function modeLabel(mode: WatchSource['mode']): string {
   return mode === 'FEED' ? 'Feed RSS/Atom' : mode === 'THREAD' ? 'Discussione' : 'Area della pagina';
 }
@@ -1465,6 +1473,24 @@ export default function UpdatesPage() {
     setPreviewId(null);
   }
 
+  /** Cerca il contenuto di un articolo tra tutti gli altri: azzera lo scope e usa il
+   *  titolo (prima parte, senza il nome del sito) come query, con espansione concetti. */
+  function searchSimilar(it: WatchItem) {
+    const base = (it.titleIt || it.title || '').trim();
+    const q = (base.split(/\s[|\-–—]\s/)[0].trim() || base).slice(0, 120);
+    if (!q) return;
+    setPreviewId(null);
+    setActiveSource(null);
+    setActiveSite(null);
+    setActiveCategory(null);
+    setScopeCategory(null);
+    setOnlyUnread(false);
+    setActiveTag(null);
+    setCursorId(null);
+    setItemQuery(q);
+    setSearchQ(q);
+  }
+
   // Cambiando fonte (o sito/categoria) l'anteprima della fonte precedente si chiude
   useEffect(() => { setPreviewId(null); }, [activeSource, activeSite, activeCategory]);
 
@@ -1766,6 +1792,7 @@ export default function UpdatesPage() {
                                 ? <MessagesSquare size={14} style={{ color: 'var(--text-faint)', flexShrink: 0 }} aria-hidden="true" />
                                 : <LayoutList size={14} style={{ color: 'var(--text-faint)', flexShrink: 0 }} aria-hidden="true" />}
                       <span className="bookmark-title" style={layout.wrapSourceNames ? { whiteSpace: 'normal', overflowWrap: 'anywhere' } : undefined}>{s.name}</span>
+                      {isNewSource(s.createdAt) && <span className="badge badge-new shrink-0" title={`Fonte aggiunta il ${new Date(s.createdAt).toLocaleDateString('it-IT')}`}>Nuova</span>}
                       <SourceKindIcon source={s} />
                       {s.fetcher === 'EXTENSION' && <Puzzle size={12} className="shrink-0 text-fg-faint" aria-label="Controllata dall'estensione del browser" />}
                       {s.delivery === 'INSTANT' && <Bell size={12} className="shrink-0 text-fg-faint" aria-label="Notifica subito" />}
@@ -2902,6 +2929,7 @@ export default function UpdatesPage() {
           onClose={closePreview}
           onSave={save}
           onMarkUnread={(it) => { setRead(it, false); closePreview(); }}
+          onSearchSimilar={searchSimilar}
         />
       )}
     </div>
