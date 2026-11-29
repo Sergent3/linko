@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BookmarkPlus, Circle, ExternalLink, Languages, MonitorSmartphone, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import { watchApi } from '@/lib/api';
 import { asPaper, escapeHtml } from '@/lib/paper';
 import { translateHtml, translateTexts } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
+import { rememberViewerPreview } from '@/lib/viewer-return';
 import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
 import PaperPanel from '@/components/updates/PaperPanel';
 import { ItemTags } from '@/components/updates/SearchChips';
@@ -37,6 +38,8 @@ interface Props {
   onMarkUnread: (item: WatchItem) => void;
   /** Apre un articolo simile nell'anteprima stessa (se assente, i simili aprono il sito). */
   onOpenItem?: (item: WatchItem) => void;
+  /** Apre l'anteprima col pannello "Articoli simili" già aperto (dal pulsante nella rivista/lista). */
+  initialSimilar?: boolean;
 }
 
 /**
@@ -49,12 +52,44 @@ function backHere(): string {
   return typeof window === 'undefined' ? '/updates' : window.location.pathname + window.location.search;
 }
 
-export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkUnread, onOpenItem }: Props) {
+export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkUnread, onOpenItem, initialSimilar }: Props) {
   const viewerAvailable = useViewerAvailable();
-  const [showSimilar, setShowSimilar] = useState(false);
+  const [showSimilar, setShowSimilar] = useState(!!initialSimilar);
   const [similar, setSimilar] = useState<SimilarItem[] | null>(null);
   const [similarLoading, setSimilarLoading] = useState(false);
   const [similarError, setSimilarError] = useState('');
+  // Titoli dei simili tradotti in italiano (solo quelli senza traduzione già salvata)
+  const [similarTitles, setSimilarTitles] = useState<Map<string, string>>(new Map());
+  // L'elemento attivo: evita di applicare un risultato arrivato dopo aver cambiato articolo
+  const similarIdRef = useRef(item.id);
+  similarIdRef.current = item.id;
+  const loadSimilar = useCallback(async (id: string) => {
+    setSimilarLoading(true);
+    setSimilarError('');
+    try {
+      const res = await watchApi.similar(id, { limit: 20 });
+      if (similarIdRef.current !== id) return;
+      setSimilar(res.data);
+      // Traduce i titoli che non hanno già una traduzione salvata
+      const toTranslate = res.data.filter((s) => !s.titleIt);
+      if (toTranslate.length > 0) {
+        translateTexts(toTranslate.map((s) => s.title), 'it')
+          .then(({ texts }) => {
+            if (similarIdRef.current !== id) return;
+            setSimilarTitles((prev) => {
+              const next = new Map(prev);
+              toTranslate.forEach((s, i) => { if (texts[i]) next.set(s.id, texts[i]); });
+              return next;
+            });
+          })
+          .catch(() => { /* traduzione non disponibile: resta il titolo originale */ });
+      }
+    } catch (err) {
+      if (similarIdRef.current === id) setSimilarError((err as Error).message);
+    } finally {
+      if (similarIdRef.current === id) setSimilarLoading(false);
+    }
+  }, []);
   const paper = asPaper(item.paper);
   const [content, setContent] = useState<WatchItemContent | null>(paper ? null : cache.get(item.id) ?? null);
   const [error, setError] = useState('');
@@ -85,13 +120,16 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     setSummarizing(false);
   }, [item.id]);
 
-  // Articoli simili: ripartono a ogni elemento, caricati alla prima apertura del pannello
+  // Articoli simili: ripartono a ogni elemento. Col pulsante della rivista/lista (initialSimilar)
+  // il pannello parte già aperto e li carica subito; altrimenti alla prima apertura.
   useEffect(() => {
-    setShowSimilar(false);
     setSimilar(null);
     setSimilarError('');
     setSimilarLoading(false);
-  }, [item.id]);
+    setSimilarTitles(new Map());
+    setShowSimilar(!!initialSimilar);
+    if (initialSimilar) loadSimilar(item.id);
+  }, [item.id, initialSimilar, loadSimilar]);
 
   useEffect(() => {
     bodyRef.current?.scrollTo({ top: 0 });
@@ -169,21 +207,10 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     }
   }
 
-  async function toggleSimilar() {
+  function toggleSimilar() {
     if (showSimilar) { setShowSimilar(false); return; }
     setShowSimilar(true);
-    if (similar || similarLoading) return;
-    const id = item.id;
-    setSimilarLoading(true);
-    setSimilarError('');
-    try {
-      const res = await watchApi.similar(id, { limit: 20 });
-      if (id === item.id) setSimilar(res.data);
-    } catch (err) {
-      if (id === item.id) setSimilarError((err as Error).message);
-    } finally {
-      if (id === item.id) setSimilarLoading(false);
-    }
+    if (!similar && !similarLoading) loadSimilar(item.id);
   }
 
   return (
@@ -229,6 +256,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             aria-label="Apri nel viewer remoto"
             title="Apri nel viewer remoto (v)"
             data-viewer-open
+            onClick={() => rememberViewerPreview(item, viewerBack ?? backHere())}
           >
             <MonitorSmartphone size={16} aria-hidden="true" />
           </a>
@@ -292,7 +320,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
                         }
                       }}
                     >
-                      <span className="item-similar-title">{s.titleIt || s.title}</span>
+                      <span className="item-similar-title">{s.titleIt || similarTitles.get(s.id) || s.title}</span>
                       <span className="item-similar-src">{s.source.name}</span>
                     </a>
                   </li>

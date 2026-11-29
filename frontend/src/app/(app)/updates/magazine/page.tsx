@@ -14,6 +14,7 @@ import { watchApi } from '@/lib/api';
 import { asPaper, authorsLabel, sourceLabel } from '@/lib/paper';
 import { translateTexts, withEnglish } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
+import { rememberViewerPreview, takeViewerPreview } from '@/lib/viewer-return';
 import type { ItemTag, MagazineItem, MagazineResponse, MagazineSection, MagazineTopic, WatchItem, WatchSource } from '@/types/api';
 
 /* Rivista degli aggiornamenti: pochi elementi per fonte, divisi per categoria. Nella rivista intera
@@ -283,9 +284,11 @@ interface CardProps {
   onSource?: (item: MagazineItem) => void;
   /** La fonte è stata aggiunta da meno di una settimana. */
   isNew?: boolean;
+  /** Cerca articoli simili a questo (apre l'anteprima col pannello dei simili). */
+  onSimilar?: (item: MagazineItem) => void;
 }
 
-function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead, onSave, onHide, onSummary, onOpenTag, onUntag, onSource, isNew }: CardProps) {
+function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead, onSave, onHide, onSummary, onOpenTag, onUntag, onSource, isNew, onSimilar }: CardProps) {
   const paper = asPaper(item.paper);
   // Un paper non ha copertina: non si va a cercare l'og:image della pagina
   const [image, ref, imageFailed] = useCover(paper ? { ...item, image: null, imageCheckedAt: item.imageCheckedAt ?? item.listedAt } : item);
@@ -293,11 +296,13 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
   const others = Math.max(0, item.sourceFresh - 1);
   const time = when(item.listedAt, now);
   const viewerAvailable = useViewerAvailable();
-  // Viewer remoto: segna letto, poi apre; la ✕ del viewer torna alla rivista com'era (argomento, ricerca)
+  // Viewer remoto: segna letto, poi apre; la ✕ del viewer riapre l'anteprima di questo articolo
   const openViewer = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) { onRead(item, true); return; }
     e.preventDefault();
-    const href = viewerItemHref(item.id, window.location.pathname + window.location.search);
+    const back = window.location.pathname + window.location.search;
+    const href = viewerItemHref(item.id, back);
+    rememberViewerPreview(item, back);
     Promise.resolve(onRead(item, true)).finally(() => { window.location.href = href; });
   };
   const open =(e: React.MouseEvent) => {
@@ -355,6 +360,11 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
             <button type="button" className="icon-btn icon-btn-sm" onClick={() => onSummary(item)} aria-label="Riassunto rapido" title="Riassunto rapido (senza aprire l’articolo)">
               <FileText size={14} aria-hidden="true" />
             </button>
+            {onSimilar && (
+              <button type="button" className="icon-btn icon-btn-sm" onClick={() => onSimilar(item)} aria-label="Articoli simili" title="Articoli simili: altri aggiornamenti sullo stesso tema">
+                <Search size={14} aria-hidden="true" />
+              </button>
+            )}
             {paper?.pdfUrl && (
               <a href={paper.pdfUrl} className="icon-btn icon-btn-sm" target="_blank" rel="noopener noreferrer" onClick={() => onRead(item, true)} aria-label="Apri il PDF" title="Apri il PDF sul dispositivo">
                 <FileDown size={14} aria-hidden="true" />
@@ -432,6 +442,8 @@ export default function MagazinePage() {
   // Fonte da portare in vista appena l'argomento è caricato
   const pendingSource = useRef<string | null>(null);
   const [preview, setPreview] = useState<WatchItem | null>(null);
+  // Anteprima aperta col pannello "Articoli simili" già aperto (pulsante sulla scheda)
+  const [previewSimilar, setPreviewSimilar] = useState(false);
   // Finestra "Riassunto" rapido, senza aprire l'articolo
   const [summaryFor, setSummaryFor] = useState<WatchItem | null>(null);
   const [translations, setTranslations] = useState<Map<string, string>>(new Map());
@@ -629,9 +641,23 @@ export default function MagazinePage() {
   }
 
   function openPreview(item: WatchItem) {
+    setPreviewSimilar(false);
     setPreview(item);
     setRead(item, true);
   }
+
+  // Dalla scheda: apre l'anteprima col pannello "Articoli simili" già aperto
+  function openSimilar(item: WatchItem) {
+    setPreviewSimilar(true);
+    setPreview(item);
+    setRead(item, true);
+  }
+
+  // Tornando dal viewer: riapre l'anteprima dell'articolo che l'aveva aperto
+  useEffect(() => {
+    const it = takeViewerPreview();
+    if (it) { setPreviewSimilar(false); setPreview(it); }
+  }, []);
 
   async function save(item: WatchItem) {
     try {
@@ -1029,6 +1055,7 @@ export default function MagazinePage() {
                     onSummary={setSummaryFor}
                     onOpenTag={(t) => { srcBack.current = null; setSrcId(null); pickChip(t); }}
                     onUntag={untag}
+                    onSimilar={openSimilar}
                   />
                 ))}
               </div>
@@ -1134,6 +1161,7 @@ export default function MagazinePage() {
                       onUntag={untag}
                       onSource={openSource}
                       isNew={newSourceIds.has(item.sourceId)}
+                      onSimilar={openSimilar}
                     />
                   ))}
                 </div>
@@ -1170,6 +1198,7 @@ export default function MagazinePage() {
                       onUntag={untag}
                       onSource={openSource}
                       isNew={newSourceIds.has(item.sourceId)}
+                      onSimilar={openSimilar}
                         />
                       ))}
                     </div>
@@ -1206,6 +1235,7 @@ export default function MagazinePage() {
                       onUntag={untag}
                       onSource={openSource}
                       isNew={newSourceIds.has(item.sourceId)}
+                      onSimilar={openSimilar}
                     />
                   ))}
                 </div>
@@ -1231,6 +1261,7 @@ export default function MagazinePage() {
           onSave={save}
           onMarkUnread={(it) => { setRead(it, false); setPreview(null); }}
           onOpenItem={openPreview}
+          initialSimilar={previewSimilar}
         />
       )}
 

@@ -1,13 +1,49 @@
 'use client';
 
 import { useEffect } from 'react';
+import type { WatchItem } from '@/types/api';
 
 // Ritorno dal viewer remoto: il viewer apre con navigazione piena e la ✕ fa location.replace(back),
 // quindi la pagina Linko si ricarica da capo e lo scroll va perso. Qui memorizziamo la posizione
 // prima di aprire e la ripristiniamo quando si torna su quella stessa pagina (una volta sola).
 
 const KEY = 'linko:viewer-return';
+const PREVIEW_KEY = 'linko:viewer-preview';
 const MAX_AGE_MS = 30 * 60_000; // oltre mezz'ora il ritorno non è più sensato
+
+/**
+ * Prima di aprire il viewer da un articolo: ricorda l'articolo, per riaprirne l'anteprima al
+ * ritorno. `back` = stesso path passato al viewer (quello su cui la ✕ fa tornare).
+ */
+export function rememberViewerPreview(item: WatchItem, back: string): void {
+  if (!back || !back.startsWith('/')) return;
+  try {
+    sessionStorage.setItem(PREVIEW_KEY, JSON.stringify({ back, item, t: Date.now() }));
+  } catch {
+    /* storage non disponibile: niente riapertura */
+  }
+}
+
+/** Al ritorno sulla pagina: l'articolo di cui riaprire l'anteprima (una volta sola), se il back combacia. */
+export function takeViewerPreview(): WatchItem | null {
+  try {
+    const raw = sessionStorage.getItem(PREVIEW_KEY);
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as { back?: string; item?: WatchItem; t?: number };
+    if (!saved?.item || typeof saved.back !== 'string') return null;
+    const stale = saved.t ? Date.now() - saved.t > MAX_AGE_MS : false;
+    const here = window.location.pathname + window.location.search;
+    const matches = saved.back === here || saved.back === window.location.pathname;
+    if (stale || !matches) {
+      if (stale) sessionStorage.removeItem(PREVIEW_KEY);
+      return null;
+    }
+    sessionStorage.removeItem(PREVIEW_KEY);
+    return saved.item;
+  } catch {
+    return null;
+  }
+}
 
 /** Prima di aprire il viewer: memorizza dove tornare. `back` = stesso path passato al viewer. */
 export function rememberViewerReturn(back: string): void {

@@ -15,7 +15,8 @@ import { mkdir, readFile, stat, writeFile } from 'fs/promises';
 import { createCanvas, DOMMatrix, Path2D, type Canvas } from '@napi-rs/canvas';
 import { AppError } from '../../middleware/error.middleware';
 
-const require = createRequire(__filename);
+// Non chiamarla "require": in un modulo CommonJS il nome è riservato e TS dà errore
+const requireFrom = createRequire(__filename);
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const MAX_PAGE = 40;
@@ -152,7 +153,7 @@ function loadPdfjs(): Promise<PdfjsModule> {
   if (!pdfjsModule) {
     pdfjsModule = import('pdfjs-dist/legacy/build/pdf.mjs').then((mod) => {
       const pdfjs = mod as unknown as PdfjsModule;
-      const worker = require.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs');
+      const worker = requireFrom.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs');
       pdfjs.GlobalWorkerOptions.workerSrc = pathToFileURL(worker).href;
       return pdfjs;
     });
@@ -165,7 +166,7 @@ export async function renderPdfBuffer(data: Uint8Array, page: number): Promise<{
   if (!Number.isInteger(page) || page < 1 || page > MAX_PAGE) throw new AppError(422, 'Pagina non valida');
   ensureCanvas();
   const pdfjs = await loadPdfjs();
-  const root = path.dirname(require.resolve('pdfjs-dist/package.json'));
+  const root = path.dirname(requireFrom.resolve('pdfjs-dist/package.json'));
   let doc: PdfjsDoc | null = null;
   try {
     doc = await pdfjs.getDocument({

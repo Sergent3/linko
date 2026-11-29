@@ -792,8 +792,9 @@ export async function similarItems(
   };
   if (!concepts.length) return { data: [], meta };
 
-  // Quanti concetti dell'articolo compaiono in ciascun altro aggiornamento (titolo, traduzione, URL)
-  const hay = Prisma.sql`(i.title || ' ' || coalesce(i."titleIt", '') || ' ' || i.url)`;
+  // Quanti concetti dell'articolo compaiono in ciascun altro aggiornamento (titolo, traduzione,
+  // URL, abstract e autori dei paper). Stessa espressione dell'indice trgm e di findMatches.
+  const hay = Prisma.sql`(i.title || ' ' || coalesce(i."titleIt", '') || ' ' || i.url || ' ' || coalesce(i.paper->>'abstract', '') || ' ' || coalesce(i.paper->>'authorsLine', ''))`;
   const perConcept = concepts.map((forms) => Prisma.sql`(CASE WHEN ${hay} ~* ${anyOf(forms)} THEN 1 ELSE 0 END)`);
   const shared = Prisma.join(perConcept, ' + ');
   const anyPattern = concepts.map(anyOf).join('|');

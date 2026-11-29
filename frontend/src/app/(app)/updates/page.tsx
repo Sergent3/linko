@@ -20,7 +20,7 @@ import { CREDENTIALS_CHANGED_EVENT, WATCH_UNREAD_EVENT } from '@/components/layo
 import { useUI } from '@/components/ui/UIProvider';
 import { bookmarks as bookmarksApi, folders as foldersApi, watchApi } from '@/lib/api';
 import { useViewerAvailable, viewerItemHref, viewerSourceHref } from '@/lib/viewer';
-import { rememberViewerReturn } from '@/lib/viewer-return';
+import { rememberViewerPreview, rememberViewerReturn, takeViewerPreview } from '@/lib/viewer-return';
 import { groupItems, type ItemGroup } from '@/lib/group-items';
 import { translateTexts, withEnglish } from '@/lib/translate';
 import {
@@ -812,6 +812,8 @@ export default function UpdatesPage() {
     if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) { setRead(item, true); return; }
     e.preventDefault();
     const href = e.currentTarget.href;
+    // Tornando dal viewer si riapre l'anteprima di questo articolo
+    rememberViewerPreview(item, pageHref(item.id));
     setRead(item, true).finally(() => { window.location.href = href; });
   }
 
@@ -1477,6 +1479,16 @@ export default function UpdatesPage() {
   // Cambiando fonte (o sito/categoria) l'anteprima della fonte precedente si chiude
   useEffect(() => { setPreviewId(null); }, [activeSource, activeSite, activeCategory]);
 
+  // Tornando dal viewer: riapre l'anteprima dell'articolo che l'aveva aperto. Dopo l'effetto
+  // qui sopra (che azzera l'anteprima quando lo scope si assesta al montaggio) e una volta sola.
+  const reopenedViewer = useRef(false);
+  useEffect(() => {
+    if (!ready || reopenedViewer.current) return;
+    reopenedViewer.current = true;
+    const it = takeViewerPreview();
+    if (it) openPreview(it);
+  }, [ready]);
+
   // Il gestore viene riletto a ogni render: usa sempre lo stato aggiornato
   const keyHandler = useRef<(e: KeyboardEvent) => void>(() => {});
   keyHandler.current = (e: KeyboardEvent) => {
@@ -1519,7 +1531,7 @@ export default function UpdatesPage() {
         const target = previewItem ?? (row ? row.item ?? groupTarget(row.group) : null);
         if (!target || !viewerAvailable) return;
         e.preventDefault();
-        { const back = pageHref(target.id); rememberViewerReturn(back); setRead(target, true).finally(() => { window.location.href = viewerItemHref(target.id, back); }); }
+        { const back = pageHref(target.id); rememberViewerReturn(back); rememberViewerPreview(target, back); setRead(target, true).finally(() => { window.location.href = viewerItemHref(target.id, back); }); }
         break;
       }
       case 'm':
