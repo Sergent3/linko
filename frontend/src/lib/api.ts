@@ -114,11 +114,11 @@ async function doRefresh(): Promise<string> {
   return locks ? locks.request('linko-refresh', run) : run();
 }
 
-async function request<T>(
+async function authorizedFetch(
   path: string,
   options: RequestInit = {},
   retry = true,
-): Promise<T> {
+): Promise<Response> {
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>),
   };
@@ -160,8 +160,18 @@ async function request<T>(
       refreshQueue = [];
     }
     headers['Authorization'] = `Bearer ${newToken}`;
-    return request<T>(path, { ...options, headers }, false);
+    return authorizedFetch(path, { ...options, headers }, false);
   }
+
+  return res;
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  retry = true,
+): Promise<T> {
+  const res = await authorizedFetch(path, options, retry);
 
   if (res.status === 204) return undefined as T;
 
@@ -176,6 +186,18 @@ async function request<T>(
   }
 
   return body as T;
+}
+
+/** Risposta binaria (l'anteprima PDF è un'immagine): stesso rinnovo del token di request. */
+export async function requestBlob(path: string): Promise<{ blob: Blob; headers: Headers }> {
+  const res = await authorizedFetch(path);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: `Il server non ha risposto (HTTP ${res.status}): riprova` }));
+    const err = new Error(body.error ?? body.message ?? 'Errore sconosciuto') as Error & { status: number };
+    err.status = res.status;
+    throw err;
+  }
+  return { blob: await res.blob(), headers: res.headers };
 }
 
 // ── Auth ───────────────────────────────────────────────────────────────────────
@@ -450,6 +472,9 @@ export const watchApi = {
 
   checkNow: (id: string) => request<WatchSource>(`/watch/sources/${id}/check`, { method: 'POST' }),
 
+  /** Articoli della fonte usciti negli ultimi 7 giorni, letti compresi. */
+  sourceWeek: (sourceId: string) => request<{ since: string; data: WatchItem[] }>(`/watch/sources/${sourceId}/week`),
+
   /** Controlla subito tutte le fonti attive. */
   syncAll: () => request<{ server: number; browser: number }>('/watch/sync', { method: 'POST' }),
 
@@ -491,6 +516,13 @@ export const watchApi = {
     if (opts.limit) params.set('limit', String(opts.limit));
     const qs = params.toString();
     return request<SimilarResponse>(`/watch/items/${id}/similar${qs ? `?${qs}` : ''}`);
+  },
+
+  /** Una pagina del PDF del paper, già resa come immagine. */
+  itemPdfPage: async (id: string, page: number) => {
+    const { blob, headers } = await requestBlob(`/watch/items/${id}/pdf?page=${page}`);
+    const total = Number(headers.get('X-Pdf-Pages') ?? '0');
+    return { blob, total: Number.isFinite(total) && total > 0 ? total : page };
   },
 
   magazine: (opts: { days?: number; limit?: number; perSource?: number; category?: string; order?: 'rare' | 'busy' | 'recent'; q?: string; qAlt?: string; tagId?: string } = {}) => {

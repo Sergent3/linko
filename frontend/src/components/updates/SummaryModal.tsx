@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { RefreshCw, ExternalLink } from 'lucide-react';
 import Modal from '@/components/ui/Modal';
 import { watchApi } from '@/lib/api';
+import { asPaper, escapeHtml } from '@/lib/paper';
 import type { WatchItem } from '@/types/api';
 
 // Brief già richiesti in questa pagina: riaprendo la finestra non si rigenera
@@ -22,6 +23,7 @@ interface Props {
  * sul server, separato dal riassunto a punti dell'anteprima.
  */
 export default function SummaryModal({ item, onClose, onOpenArticle }: Props) {
+  const paper = asPaper(item.paper);
   const [brief, setBrief] = useState<string | null>(cache.get(item.id) ?? null);
   const [loading, setLoading] = useState(!cache.has(item.id));
   const [error, setError] = useState('');
@@ -30,7 +32,8 @@ export default function SummaryModal({ item, onClose, onOpenArticle }: Props) {
     setLoading(true);
     setError('');
     try {
-      const res = await watchApi.itemBrief(item.id, undefined, force);
+      const html = paper ? `<p>${escapeHtml(paper.abstract)}</p>` : undefined;
+      const res = await watchApi.itemBrief(item.id, html, force);
       cache.set(item.id, res.brief);
       setBrief(res.brief);
     } catch (err) {
@@ -73,7 +76,7 @@ export default function SummaryModal({ item, onClose, onOpenArticle }: Props) {
       {loading && (
         <div className="flex items-center gap-2 py-6 justify-center" aria-busy="true">
           <span className="spinner" aria-hidden="true" />
-          <span className="text-sm text-fg-muted">Sto leggendo l’articolo e preparo il riassunto…</span>
+          <span className="text-sm text-fg-muted">{paper ? 'Preparo il riassunto dall’abstract…' : 'Sto leggendo l’articolo e preparo il riassunto…'}</span>
         </div>
       )}
 

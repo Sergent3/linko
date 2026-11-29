@@ -4,6 +4,7 @@
 
 import * as cheerio from 'cheerio';
 import type { AnyNode } from 'domhandler';
+import { paperOf, type Paper } from './paper';
 
 export interface FeedItem {
   title: string;
@@ -15,6 +16,8 @@ export interface FeedItem {
   key: string;
   /** Copertina ricavata dal feed (enclosure/media/itunes o primo <img> del contenuto), assoluta. */
   image?: string;
+  /** Paper accademico, se la voce porta abstract e (per le fonti note) un PDF. */
+  paper?: Paper;
 }
 
 export interface ParsedFeed {
@@ -142,7 +145,30 @@ export function parseFeed(xml: string, baseUrl: string): ParsedFeed | null {
     if (!url || !title || seen.has(key)) return;
     seen.add(key);
     const image = entryImage($, el, url);
-    items.push({ title: title.slice(0, 300), url, ...(date && { publishedAt: date }), tags: tags.filter(Boolean), key, ...(image && { image }) });
+    const description = decodeHtml(
+      $e.children('summary').first().text()
+      || $e.children('description').first().text()
+      || $e.children('content').first().text(),
+    );
+    const authors = $e.children('author').map((_, a) => decodeHtml($(a).children('name').text() || $(a).text())).get();
+    const creator = decodeHtml($e.children('dc\\:creator').first().text());
+    if (creator && !/announce/i.test(creator)) authors.push(creator);
+    const pdfUrls: string[] = [];
+    $e.find('link, enclosure').each((__, c) => {
+      const type = ($(c).attr('type') ?? '').toLowerCase();
+      const label = ($(c).attr('title') ?? '').toLowerCase();
+      const href = $(c).attr('href') ?? $(c).attr('url');
+      if (href && (type === 'application/pdf' || label === 'pdf' || /\.pdf(?:$|[?#])/i.test(href))) {
+        const abs = absolute(href, url);
+        if (abs) pdfUrls.push(abs);
+      }
+    });
+    const paper = paperOf({ url, tags, description, authors, pdfUrls }) ?? undefined;
+    items.push({
+      title: title.slice(0, 300), url, ...(date && { publishedAt: date }), tags: tags.filter(Boolean), key,
+      ...(image && { image }),
+      ...(paper && { paper }),
+    });
   });
 
   return { title: feedTitle, items };

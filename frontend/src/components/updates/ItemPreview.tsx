@@ -3,9 +3,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { BookmarkPlus, Circle, ExternalLink, Languages, MonitorSmartphone, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import { watchApi } from '@/lib/api';
+import { asPaper, escapeHtml } from '@/lib/paper';
 import { translateHtml, translateTexts } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
 import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
+import PaperPanel from '@/components/updates/PaperPanel';
 import { ItemTags } from '@/components/updates/SearchChips';
 import { ITEM_TAGGED_EVENT, OPEN_CHIP_EVENT, type ItemTaggedDetail } from '@/components/updates/SelectionTagger';
 import type { ItemTag, SimilarItem, WatchItem, WatchItemContent } from '@/types/api';
@@ -53,9 +55,10 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
   const [similar, setSimilar] = useState<SimilarItem[] | null>(null);
   const [similarLoading, setSimilarLoading] = useState(false);
   const [similarError, setSimilarError] = useState('');
-  const [content, setContent] = useState<WatchItemContent | null>(cache.get(item.id) ?? null);
+  const paper = asPaper(item.paper);
+  const [content, setContent] = useState<WatchItemContent | null>(paper ? null : cache.get(item.id) ?? null);
   const [error, setError] = useState('');
-  const [loading, setLoading] = useState(!cache.has(item.id));
+  const [loading, setLoading] = useState(!paper && !cache.has(item.id));
   const bodyRef = useRef<HTMLDivElement>(null);
   // Tag messi a mano: anche quelli aggiunti mentre l'anteprima è aperta
   const [tags, setTags] = useState<ItemTag[]>(item.tags ?? []);
@@ -92,6 +95,13 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
 
   useEffect(() => {
     bodyRef.current?.scrollTo({ top: 0 });
+    // Un paper ha già abstract e autori nel feed: non si scarica la pagina, né il PDF
+    if (asPaper(item.paper)) {
+      setContent(null);
+      setError('');
+      setLoading(false);
+      return;
+    }
     const cached = cache.get(item.id);
     if (cached) {
       setContent(cached);
@@ -111,7 +121,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
       .catch((err: Error) => { if (!cancelled) setError(err.message); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [item.id]);
+  }, [item.id, item.paper]);
 
   const when = content?.publishedAt ?? item.publishedAt ?? item.firstSeenAt;
   // Per i post di una discussione il titolo dell'elemento è "autore: testo": meglio quello della discussione
@@ -122,12 +132,13 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
 
   async function toggleTranslation() {
     if (translation) { setShowTranslation((v) => !v); return; }
-    if (!content) return;
+    if (!paper && !content) return;
     setTranslating(true);
     setTranslateError('');
     try {
-      const [body, title] = await Promise.all([translateHtml(content.html), translateTexts([originalHeading])]);
-      const t = { title: title.texts[0], html: body.html, from: body.from ?? title.from };
+      const t = paper
+        ? await translateTexts([originalHeading, paper.abstract]).then((r) => ({ title: r.texts[0], html: r.texts[1], from: r.from }))
+        : await Promise.all([translateHtml(content!.html), translateTexts([originalHeading])]).then(([body, title]) => ({ title: title.texts[0], html: body.html, from: body.from ?? title.from }));
       translations.set(item.id, t);
       setTranslation(t);
       setShowTranslation(true);
@@ -145,7 +156,9 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     setSummarizing(true);
     setSummaryError('');
     try {
-      const res = await watchApi.itemSummary(id, content?.html || undefined, force);
+      const html = paper ? `<p>${escapeHtml(paper.abstract)}</p>` : content?.html || undefined;
+      if (!html) return;
+      const res = await watchApi.itemSummary(id, html, force);
       const next: Summary = { bullets: res.bullets, conclusion: res.conclusion };
       summaries.set(id, next);
       if (id === item.id) setSummary(next);
@@ -177,7 +190,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     <aside className="item-preview" aria-label="Anteprima">
       <div className="item-preview-bar">
         <span className="text-xs text-fg-faint truncate flex-1">{item.source.name}</span>
-        {content && content.html.trim() && (
+        {(paper || (content && content.html.trim())) && (
           <button
             type="button"
             className="icon-btn"
@@ -193,7 +206,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
               : <Languages size={16} aria-hidden="true" style={translated ? { color: 'var(--accent-text)' } : undefined} />}
           </button>
         )}
-        {content && content.html.trim() && (
+        {(paper || (content && content.html.trim())) && (
           <button
             type="button"
             className="icon-btn"
@@ -305,9 +318,16 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             />
           </p>
         )}
-        <a href={item.url} target="_blank" rel="noopener noreferrer" className="btn btn-primary btn-sm mt-3">
-          <ExternalLink size={14} aria-hidden="true" /> Apri il link
-        </a>
+        <div className="flex flex-wrap gap-2 mt-3">
+          <a href={item.url} target="_blank" rel="noopener noreferrer" className="btn btn-primary btn-sm">
+            <ExternalLink size={14} aria-hidden="true" /> {paper ? 'Apri la pagina' : 'Apri il link'}
+          </a>
+          {paper?.pdfUrl && (
+            <a href={paper.pdfUrl} target="_blank" rel="noopener noreferrer" className="btn btn-secondary btn-sm">
+              PDF intero
+            </a>
+          )}
+        </div>
         {translated && (
           <p className="text-xs text-fg-muted mt-2" role="status">
             {translation.from === 'it'
@@ -360,7 +380,10 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             </div>
           </div>
         )}
-        {content && !loading && (
+        {paper && !loading && (
+          <PaperPanel itemId={item.id} paper={paper} abstractText={translated ? translation.html : paper.abstract} />
+        )}
+        {!paper && content && !loading && (
           <>
             {content.image && !content.html.includes(content.image) && (
               // eslint-disable-next-line @next/next/no-img-element

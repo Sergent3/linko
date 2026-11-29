@@ -137,7 +137,8 @@ export async function findMatches(
   const sets = terms.map((t) => t.map(termPattern)).filter((s) => s.length > 0);
   if (concepts?.length) sets.push(concepts.map(anyOf));
   if (sets.length === 0) return { ids: new Map(), terms }; // solo punteggiatura: niente da cercare
-  const hay = Prisma.sql`(i.title || ' ' || coalesce(i."titleIt", '') || ' ' || i.url)`;
+  // Identica all'indice WatchItem_search_trgm_idx (migrazione watch_item_paper).
+  const hay = Prisma.sql`(i.title || ' ' || coalesce(i."titleIt", '') || ' ' || i.url || ' ' || coalesce(i.paper->>'abstract', '') || ' ' || coalesce(i.paper->>'authorsLine', ''))`;
   const all = [...new Set(sets.flat())];
   const hits = (patterns: string[]) =>
     Prisma.join(patterns.map((p) => Prisma.sql`(CASE WHEN ${hay} ~* ${p} THEN 1 ELSE 0 END)`), ' + ');

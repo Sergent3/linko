@@ -3,13 +3,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileText, LayoutList, MonitorSmartphone, RefreshCw, Search, X } from 'lucide-react';
+import { BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileDown, FileText, LayoutList, MonitorSmartphone, RefreshCw, Search, X } from 'lucide-react';
 import ItemPreview from '@/components/updates/ItemPreview';
+import WeekList from '@/components/updates/WeekList';
 import SearchChips, { ItemTags } from '@/components/updates/SearchChips';
 import { ITEM_TAGGED_EVENT, ITEM_UNTAGGED_EVENT, OPEN_CHIP_EVENT, hasTextSelection, type ItemTaggedDetail, type ItemUntaggedDetail } from '@/components/updates/SelectionTagger';
 import SummaryModal from '@/components/updates/SummaryModal';
 import { useUI } from '@/components/ui/UIProvider';
 import { watchApi } from '@/lib/api';
+import { asPaper, authorsLabel, sourceLabel } from '@/lib/paper';
 import { translateTexts, withEnglish } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
 import type { ItemTag, MagazineItem, MagazineResponse, MagazineSection, MagazineTopic, WatchItem, WatchSource } from '@/types/api';
@@ -284,7 +286,9 @@ interface CardProps {
 }
 
 function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead, onSave, onHide, onSummary, onOpenTag, onUntag, onSource, isNew }: CardProps) {
-  const [image, ref, imageFailed] = useCover(item);
+  const paper = asPaper(item.paper);
+  // Un paper non ha copertina: non si va a cercare l'og:image della pagina
+  const [image, ref, imageFailed] = useCover(paper ? { ...item, image: null, imageCheckedAt: item.imageCheckedAt ?? item.listedAt } : item);
   // Altri non letti della stessa fonte nel periodo
   const others = Math.max(0, item.sourceFresh - 1);
   const time = when(item.listedAt, now);
@@ -307,10 +311,18 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
   return (
     <article ref={ref} className={`mag-card ${lead ? 'is-lead' : ''} ${item.isRead ? 'is-read' : ''}`}>
       {/* Il riquadro c'è sempre, anche senza immagine: così la pagina non si muove mentre le copertine arrivano */}
-      <a href={item.url} className={`mag-cover ${image === null ? 'is-empty' : ''}`} onClick={open} tabIndex={-1} aria-hidden="true" target="_blank" rel="noopener noreferrer">
-        {image && <img src={image} alt="" loading="lazy" referrerPolicy="no-referrer" onError={imageFailed} />}
-        {image === null && <span className="mag-cover-name">{item.source.name}</span>}
-      </a>
+      {paper ? (
+        <a href={item.url} className="mag-cover mag-cover-paper" onClick={open} tabIndex={-1} aria-hidden="true" target="_blank" rel="noopener noreferrer">
+          <span className="mag-paper-kicker">{sourceLabel(paper.source)}</span>
+          {paper.id && <span className="mag-paper-id">{paper.id}</span>}
+          {paper.categories.length > 0 && <span className="mag-paper-cats">{paper.categories.slice(0, 3).join(' · ')}</span>}
+        </a>
+      ) : (
+        <a href={item.url} className={`mag-cover ${image === null ? 'is-empty' : ''}`} onClick={open} tabIndex={-1} aria-hidden="true" target="_blank" rel="noopener noreferrer">
+          {image && <img src={image} alt="" loading="lazy" referrerPolicy="no-referrer" onError={imageFailed} />}
+          {image === null && <span className="mag-cover-name">{item.source.name}</span>}
+        </a>
+      )}
       <div className="mag-body" data-tag-item={item.id}>
         <div className="mag-source">
           <Favicon site={siteOf(item.url)} />
@@ -328,6 +340,8 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
           <a href={item.url} onClick={open} target="_blank" rel="noopener noreferrer" draggable={false}>{item.title}</a>
         </h3>
         {translation && <p className="mag-title-it" lang="it">{translation}</p>}
+        {paper && paper.authors.length > 0 && <p className="mag-paper-authors">{authorsLabel(paper.authors)}</p>}
+        {paper && <p className="mag-paper-abstract">{paper.abstract}</p>}
         {item.tags && item.tags.length > 0 && (
           <div className="mag-tags">
             <ItemTags itemId={item.id} tags={item.tags} onOpen={onOpenTag} onRemoved={(tagId) => onUntag(item, tagId)} />
@@ -341,6 +355,11 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
             <button type="button" className="icon-btn icon-btn-sm" onClick={() => onSummary(item)} aria-label="Riassunto rapido" title="Riassunto rapido (senza aprire l’articolo)">
               <FileText size={14} aria-hidden="true" />
             </button>
+            {paper?.pdfUrl && (
+              <a href={paper.pdfUrl} className="icon-btn icon-btn-sm" target="_blank" rel="noopener noreferrer" onClick={() => onRead(item, true)} aria-label="Apri il PDF" title="Apri il PDF sul dispositivo">
+                <FileDown size={14} aria-hidden="true" />
+              </a>
+            )}
             {viewerAvailable && (
               <a href={viewerItemHref(item.id, '/updates/magazine')} className="icon-btn icon-btn-sm" onClick={openViewer} aria-label="Apri nel viewer remoto" title="Apri nel viewer remoto">
                 <MonitorSmartphone size={14} aria-hidden="true" />
@@ -987,6 +1006,7 @@ export default function MagazinePage() {
               <span className="flex-1" />
               <Link href={`/updates?source=${encodeURIComponent(srcId)}`} className="btn btn-ghost btn-sm" title="Apri la fonte nella lista">Lista</Link>
             </header>
+            <WeekList sourceId={srcId} onOpen={openPreview} />
             {srcItems === null ? (
               <div className="mag-grid" aria-label="Caricamento">
                 {Array.from({ length: 6 }, (_, i) => <div key={i} className="mag-card mag-skeleton" />)}

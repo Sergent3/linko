@@ -20,6 +20,8 @@ import { packSummary, plainText, summarize, summarizeBrief, unpackSummary } from
 import { publicImage, rewriteOnionImages } from '../../lib/onion-image';
 import { TAG_SELECT, chipSearch, flatTags, listSearchChips } from './item-tags';
 import { cleanImageUrl, duplicateKeys, knownImage, pickForMagazine } from './magazine';
+import { paperAsHtml, readPaper } from './paper';
+import { renderPdfPage } from './paper-pdf';
 import type { CreateDomainMoveDto, CreateSourceDto, ListItemsDto, MagazineDto, SOURCE_TYPES, SummaryDto, SummarizeTextDto, TitleTranslationsDto, PreviewDto, ReadAllDto, SaveCredentialDto, UpdateItemDto, UpdateSourceDto } from './watch.schema';
 
 const PREVIEW_TIMEOUT_MS = 90_000;
@@ -694,6 +696,40 @@ export async function magazine(dto: MagazineDto, userId: string, revealHidden = 
   };
 }
 
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Articoli della fonte usciti negli ultimi 7 giorni, letti compresi.
+ * Conta la data di pubblicazione; se manca, quella in cui Linko li ha visti.
+ */
+export async function sourceWeek(sourceId: string, userId: string) {
+  await assertSource(sourceId, userId);
+  const since = new Date(Date.now() - WEEK_MS);
+  const rows = await prisma.watchItem.findMany({
+    where: {
+      sourceId,
+      userId,
+      isHidden: false,
+      OR: [
+        { publishedAt: { gte: since } },
+        { AND: [{ publishedAt: null }, { listedAt: { gte: since } }] },
+      ],
+    },
+    take: 200,
+    include: ITEM_SOURCE,
+  });
+  rows.sort((a, b) => ((b.publishedAt ?? b.listedAt).getTime()) - ((a.publishedAt ?? a.listedAt).getTime()));
+  return { since: since.toISOString(), data: rows.map((row) => flatTags(row)) };
+}
+
+/** Una pagina del PDF del paper, come immagine. Il file si scarica solo qui, su richiesta. */
+export async function itemPdf(id: string, userId: string, page: number) {
+  const item = await assertItem(id, userId);
+  const paper = readPaper(item.paper);
+  if (!paper?.pdfUrl) throw new AppError(404, 'Questo elemento non ha un PDF');
+  return renderPdfPage(paper.pdfUrl, page);
+}
+
 /**
  * Copertina dell'elemento (og:image della pagina): il worker la cerca la prima volta,
  * poi resta salvata. Anche "non trovata" si ricorda, per non riprovare a ogni apertura.
@@ -848,7 +884,8 @@ export async function itemContent(id: string, userId: string) {
 export async function itemSummary(id: string, userId: string, dto: SummaryDto) {
   const item = await assertItem(id, userId);
   if (item.summary.length > 0 && !dto.force) return { ...unpackSummary(item.summary), cached: true };
-  const html = dto.html ?? (await itemContent(id, userId)).html;
+  const paper = readPaper(item.paper);
+  const html = dto.html ?? (paper ? paperAsHtml(paper.abstract) : (await itemContent(id, userId)).html);
   const summary = await summarize(item.title, plainText(html));
   await prisma.watchItem.update({ where: { id }, data: { summary: packSummary(summary) } });
   return { ...summary, cached: false };
@@ -858,7 +895,8 @@ export async function itemSummary(id: string, userId: string, dto: SummaryDto) {
 export async function itemBrief(id: string, userId: string, dto: SummaryDto) {
   const item = await assertItem(id, userId);
   if (item.summaryBrief && !dto.force) return { brief: item.summaryBrief, cached: true };
-  const html = dto.html ?? (await itemContent(id, userId)).html;
+  const paper = readPaper(item.paper);
+  const html = dto.html ?? (paper ? paperAsHtml(paper.abstract) : (await itemContent(id, userId)).html);
   const brief = await summarizeBrief(item.title, plainText(html));
   await prisma.watchItem.update({ where: { id }, data: { summaryBrief: brief } });
   return { brief, cached: false };

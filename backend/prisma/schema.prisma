@@ -283,6 +283,7 @@ model WatchItem {
   listedAt        DateTime      @default(now()) // posizione in lista: pubblicazione o scoperta (trigger nel database)
   image           String? // copertina (og:image), cercata solo per gli elementi mostrati nella rivista
   imageCheckedAt  DateTime? // quando è stata cercata, anche senza trovarla
+  paper           Json? // scheda di un paper: autori, abstract, categorie, pdfUrl (vedi worker/src/watch/paper.ts)
 
   source WatchSource    @relation(fields: [sourceId], references: [id], onDelete: Cascade)
   user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -292,8 +293,8 @@ model WatchItem {
   @@index([userId, isRead, firstSeenAt])
   @@index([userId, firstSeenAt(sort: Desc)])
   @@index([userId, listedAt(sort: Desc)])
-  // + indice a trigrammi per la ricerca (title || titleIt || url), fatto a mano nella
-  //   migrazione 20261118100000_watch_item_search_trgm: Prisma non lo può descrivere qui
+  // + indice a trigrammi per la ricerca (titolo, titleIt, url, abstract, autori),
+  //   fatto a mano: 20261129120000_watch_item_paper. Prisma non lo può descrivere qui.
 }
 
 // Tag messi a mano su un aggiornamento (selezionando una parola del titolo o del testo)

@@ -283,6 +283,7 @@ model WatchItem {
   listedAt        DateTime      @default(now()) // posizione in lista: pubblicazione o scoperta (trigger nel database)
   image           String? // copertina (og:image), cercata solo per gli elementi mostrati nella rivista
   imageCheckedAt  DateTime? // quando è stata cercata, anche senza trovarla
+  paper           Json? // scheda di un paper: autori, abstract, categorie, pdfUrl (vedi worker/src/watch/paper.ts)
 
   source WatchSource    @relation(fields: [sourceId], references: [id], onDelete: Cascade)
   user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)

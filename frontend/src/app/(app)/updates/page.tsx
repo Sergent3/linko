@@ -12,6 +12,7 @@ import AddSourceWizard from '@/components/updates/AddSourceWizard';
 import Modal from '@/components/ui/Modal';
 import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
 import ItemPreview from '@/components/updates/ItemPreview';
+import WeekList from '@/components/updates/WeekList';
 import NotificationsModal from '@/components/updates/NotificationsModal';
 import SearchChips, { ItemTags } from '@/components/updates/SearchChips';
 import { ITEM_TAGGED_EVENT, ITEM_UNTAGGED_EVENT, OPEN_CHIP_EVENT, hasTextSelection, type ItemTaggedDetail, type ItemUntaggedDetail } from '@/components/updates/SelectionTagger';
@@ -2505,6 +2506,9 @@ export default function UpdatesPage() {
             )}
           </div>
           <SearchChips active={activeTag?.id ?? null} onPick={openChip} />
+          {activeSource && !searchQ && !activeTag && (
+            <WeekList sourceId={activeSource} onOpen={openPreview} />
+          )}
           {/* Panoramica dei siti con aggiornamenti, per categoria: solo al livello "tutti" (nessun
               filtro attivo), così non duplica il contesto quando si sta già guardando qualcosa. */}
           {!activeSource && !activeSite && !activeCategory && !scopeCategory && !activeTag && !searchQ && overview.length > 0 && (

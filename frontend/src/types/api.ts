@@ -203,6 +203,8 @@ export interface WatchItem {
   imageCheckedAt?: string | null;
   /** Tag messi a mano selezionando una parola. */
   tags?: ItemTag[];
+  /** Scheda di un paper (autori, abstract, categorie, pdfUrl), se il feed la portava. */
+  paper?: unknown;
 }
 
 export interface ItemTag { id: string; name: string }

@@ -18,6 +18,7 @@
  */
 
 import { createHash } from 'crypto';
+import { Prisma } from '@prisma/client';
 import { Job, Queue } from 'bullmq';
 import { prisma } from '../lib/prisma';
 import { fetchPage, httpErrorMessage, type FetchedPage, type SiteAuth } from '../watch/http';
@@ -25,6 +26,7 @@ import { assessAuth, AuthExpiredError, expiredAuthFor, expiredMessage, loadAuths
 import { extractItems, stableKeyUrl, suggestAreas, type ExtractedItem, type SuggestedArea } from '../watch/extract';
 import { applyFilter, parseFilter } from '../watch/filter';
 import { feedCandidates, looksLikeFeed, parseFeed } from '../watch/feed';
+import type { Paper } from '../watch/paper';
 import { detectForum } from '../watch/platform';
 import { latestUrl, parseThread, previousPageUrl, threadBase } from '../watch/thread';
 import { MAX_CATCHUP_PAGES, requestCatchUp, takeCatchUp } from '../watch/catchup';
@@ -60,6 +62,22 @@ function wellFormed(s: string): string {
     const cp = c.codePointAt(0)!;
     return cp >= 0xd800 && cp <= 0xdfff ? '�' : c;
   }).join('');
+}
+
+/** Paper pronto per Postgres: niente surrogate isolati, abstract entro un limite. */
+function storedPaper(p: Paper) {
+  const authors = p.authors.map(wellFormed).map((s) => s.trim()).filter(Boolean).slice(0, 40);
+  const abstract = wellFormed(p.abstract).replace(/\s+/g, ' ').trim().slice(0, 4000);
+  if (abstract.length < 80) return null;
+  return {
+    source: p.source,
+    ...(p.id ? { id: wellFormed(p.id).slice(0, 80) } : {}),
+    authors,
+    authorsLine: authors.join(' ').slice(0, 500),
+    categories: p.categories.map(wellFormed).map((s) => s.trim()).filter(Boolean).slice(0, 12),
+    abstract,
+    ...(p.pdfUrl ? { pdfUrl: wellFormed(p.pdfUrl).slice(0, 500) } : {}),
+  };
 }
 
 const TICK_BATCH = 100;
@@ -125,6 +143,8 @@ interface Candidate {
   tags: string[];
   /** Copertina dal feed, assoluta (vedi feed.ts). Solo per le fonti a feed. */
   image?: string;
+  /** Scheda paper, se il feed portava abstract e (quando serve) il PDF. */
+  paper?: Paper;
 }
 
 // Tempo massimo dedicato alla ricerca dei feed durante il preview del wizard
@@ -373,10 +393,14 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
       .filter((x) => x.result.matched);
 
     const keys = matching.map((x) => x.item.key);
-    const existing = new Set(
-      (await prisma.watchItem.findMany({ where: { sourceId, key: { in: keys } }, select: { key: true } })).map((i) => i.key),
-    );
+    const existingRows = keys.length === 0 ? [] : await prisma.watchItem.findMany({
+      where: { sourceId, key: { in: keys } },
+      select: { key: true, paper: true },
+    });
+    const existing = new Map(existingRows.map((i) => [i.key, i.paper]));
     const fresh = matching.filter((x) => !existing.has(x.item.key));
+    // Voci già viste senza scheda: si riempiono al giro successivo, senza riscaricare il PDF
+    const backfill = matching.filter((x) => existing.has(x.item.key) && existing.get(x.item.key) == null && x.item.paper);
     const now = new Date();
     // Al primo controllo ciò che c'è già è lo stato di partenza, non una novità;
     // per un forum con filtro, invece, i thread trovati sono proprio quelli cercati
@@ -384,21 +408,34 @@ async function check(sourceId: string, provided?: FetchedPage): Promise<void> {
 
     await prisma.$transaction([
       prisma.watchItem.createMany({
-        data: fresh.map(({ item, result }) => ({
-          sourceId,
-          userId: source.userId,
-          key: wellFormed(item.key),
-          url: wellFormed(item.url),
-          title: wellFormed(item.title),
-          publishedAt: item.publishedAt ? new Date(item.publishedAt) : null,
-          matchedTerms: result.matchedTerms.map((t) => wellFormed(t)),
-          isRead: baseline,
-          // Copertina già nel feed: niente download a richiesta dopo (imageCheckedAt = ora)
-          ...(item.image ? { image: wellFormed(item.image), imageCheckedAt: now } : {}),
-        })),
+        data: fresh.map(({ item, result }) => {
+          const paper = item.paper ? storedPaper(item.paper) : null;
+          return {
+            sourceId,
+            userId: source.userId,
+            key: wellFormed(item.key),
+            url: wellFormed(item.url),
+            title: wellFormed(item.title),
+            publishedAt: item.publishedAt ? new Date(item.publishedAt) : null,
+            matchedTerms: result.matchedTerms.map((t) => wellFormed(t)),
+            isRead: baseline,
+            // Copertina già nel feed: niente download a richiesta dopo (imageCheckedAt = ora).
+            // Un paper non ha una copertina: si segna comunque la ricerca come fatta.
+            ...(item.image ? { image: wellFormed(item.image), imageCheckedAt: now } : paper ? { imageCheckedAt: now } : {}),
+            ...(paper ? { paper } : {}),
+          };
+        }),
         skipDuplicates: true,
       }),
-      prisma.watchItem.updateMany({ where: { sourceId, key: { in: [...existing] } }, data: { lastSeenAt: now } }),
+      ...backfill.flatMap(({ item }) => {
+        const paper = item.paper ? storedPaper(item.paper) : null;
+        if (!paper) return [];
+        return [prisma.watchItem.updateMany({
+          where: { sourceId, key: item.key, paper: { equals: Prisma.DbNull } },
+          data: { paper, imageCheckedAt: now },
+        })];
+      }),
+      prisma.watchItem.updateMany({ where: { sourceId, key: { in: [...existing.keys()] } }, data: { lastSeenAt: now } }),
       prisma.watchSource.update({
         where: { id: sourceId },
         data: {

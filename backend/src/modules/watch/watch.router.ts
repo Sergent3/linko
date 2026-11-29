@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import * as service from './watch.service';
 import * as itemTags from './item-tags';
 import { getAiStatus } from './ai-status';
@@ -153,6 +154,13 @@ watchRouter.get('/sources/:id/checks', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// Articoli della fonte usciti negli ultimi 7 giorni, letti compresi
+watchRouter.get('/sources/:id/week', async (req, res, next) => {
+  try {
+    res.json(await service.sourceWeek(req.params.id, req.user.id));
+  } catch (err) { next(err); }
+});
+
 // ── Elementi ──────────────────────────────────────────────────────────────────
 
 watchRouter.get('/items', async (req, res, next) => {
@@ -172,6 +180,22 @@ watchRouter.get('/magazine', async (req, res, next) => {
 watchRouter.get('/ai-status', async (_req, res, next) => {
   try {
     res.json(await getAiStatus());
+  } catch (err) { next(err); }
+});
+
+// Una pagina del PDF, come immagine. Si scarica solo a questa richiesta.
+watchRouter.get('/items/:id/pdf', async (req, res, next) => {
+  try {
+    const page = z.coerce.number().int().min(1).max(40).parse(req.query.page ?? '1');
+    const { png, pages } = await service.itemPdf(req.params.id, req.user.id, page);
+    res.set({
+      'Content-Type': 'image/png',
+      'Content-Disposition': 'inline',
+      'Cache-Control': 'private, max-age=86400',
+      'X-Pdf-Pages': String(pages),
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.send(png);
   } catch (err) { next(err); }
 });
 
