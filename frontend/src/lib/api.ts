@@ -422,6 +422,10 @@ export const watchApi = {
   renameCategory: (from: string, to: string | null) =>
     request<{ updated: number }>('/watch/categories/rename', { method: 'POST', body: JSON.stringify({ from, to }) }),
 
+  /** Elimina una categoria con tutte le sue fonti e aggiornamenti (irreversibile). */
+  deleteCategory: (name: string) =>
+    request<{ deletedSources: number }>('/watch/categories/delete', { method: 'POST', body: JSON.stringify({ name }) }),
+
   /** Esclude (o riammette) una categoria dalla vista "Tutti". */
   setCategoryHidden: (name: string, hidden: boolean) =>
     request<{ name: string; hiddenFromAll: boolean }>('/watch/categories/hidden', { method: 'PUT', body: JSON.stringify({ name, hidden }) }),

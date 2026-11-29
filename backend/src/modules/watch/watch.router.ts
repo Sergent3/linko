@@ -10,6 +10,7 @@ import {
   previewSchema,
   readAllSchema,
   renameCategorySchema,
+  deleteCategorySchema,
   categoryHiddenSchema,
   reorderSourcesSchema,
   saveCredentialSchema,
@@ -88,6 +89,14 @@ watchRouter.post('/categories/rename', async (req, res, next) => {
   try {
     const { from, to } = renameCategorySchema.parse(req.body);
     res.json(await service.renameCategory(from, to, req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Elimina una categoria con tutte le sue fonti e aggiornamenti (irreversibile)
+watchRouter.post('/categories/delete', async (req, res, next) => {
+  try {
+    const { name } = deleteCategorySchema.parse(req.body);
+    res.json(await service.deleteCategory(name, req.user.id));
   } catch (err) { next(err); }
 });
 

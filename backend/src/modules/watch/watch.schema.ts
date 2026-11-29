@@ -187,6 +187,11 @@ export const categoryHiddenSchema = z.object({
   hidden: z.boolean(),
 });
 
+// Elimina del tutto una categoria: le sue fonti e, a cascata, i loro aggiornamenti
+export const deleteCategorySchema = z.object({
+  name: z.string().trim().min(1).max(40),
+});
+
 // Cambio di dominio indicato dall'utente: vecchio e nuovo indirizzo (o solo il dominio)
 export const createDomainMoveSchema = z.object({
   from: z.string().trim().min(3).max(500),

@@ -391,6 +391,32 @@ export async function deleteSource(id: string, userId: string) {
   await prisma.watchSource.delete({ where: { id } });
 }
 
+/** Elimina del tutto una categoria: cancella le fonti che vi appartengono — sia per
+ *  categoria esplicita, sia derivate dal nome della cartella del segnalibro (come
+ *  categoryOf) — e con esse, a cascata, i loro aggiornamenti. Rimuove anche le
+ *  preferenze della categoria. */
+export async function deleteCategory(name: string, userId: string) {
+  const sources = await prisma.watchSource.findMany({
+    where: {
+      userId,
+      OR: [
+        { category: name },
+        { category: null, bookmark: { deletedAt: null, folder: { name } } },
+      ],
+    },
+    select: { id: true },
+  });
+  const ids = sources.map((s) => s.id);
+  const deletedSources = await prisma.$transaction(async (tx) => {
+    const del = ids.length
+      ? await tx.watchSource.deleteMany({ where: { id: { in: ids }, userId } })
+      : { count: 0 };
+    await tx.watchCategory.deleteMany({ where: { userId, name } });
+    return del.count;
+  });
+  return { deletedSources };
+}
+
 /** Chiede un controllo al prossimo tick (entro un minuto). */
 export async function checkNow(id: string, userId: string) {
   await assertSource(id, userId);

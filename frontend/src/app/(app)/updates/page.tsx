@@ -1229,6 +1229,28 @@ export default function UpdatesPage() {
     }
   }
 
+  async function deleteCategory(name: string) {
+    const ok = await ui.confirm({
+      title: 'Eliminare la categoria?',
+      message: <>Tutte le fonti di <strong>{name}</strong> e <strong>tutti i loro aggiornamenti</strong> verranno eliminati. L&apos;operazione non è reversibile.</>,
+      confirmLabel: 'Elimina categoria',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const { deletedSources } = await watchApi.deleteCategory(name);
+      setSources((prev) => prev && prev.filter((s) => s.category !== name));
+      setHiddenCats((prev) => new Set([...prev].filter((c) => c !== name)));
+      if (activeCategory === name) setActiveCategory(null);
+      if (scopeCategory === name) setScopeCategory(null);
+      loadSources();
+      loadItems(1);
+      ui.toast(`Categoria eliminata (${deletedSources} fonti)`);
+    } catch {
+      ui.toast('Eliminazione non riuscita. Riprova.', { kind: 'error' });
+    }
+  }
+
   // Chiusura del menu Ordina con click esterno o Esc
   useEffect(() => {
     if (!sortMenuOpen) return;
@@ -2384,6 +2406,9 @@ export default function UpdatesPage() {
                           <button type="button" className="icon-btn icon-btn-sm" onClick={() => removeCategory(sec.category!)} aria-label={`Togli la categoria ${sec.category}`} title="Togli la categoria (le fonti restano)">
                             <X size={13} aria-hidden="true" />
                           </button>
+                          <button type="button" className="icon-btn icon-btn-sm icon-btn-danger" onClick={() => deleteCategory(sec.category!)} aria-label={`Elimina la categoria ${sec.category} con fonti e aggiornamenti`} title="Elimina categoria (fonti + aggiornamenti)">
+                            <Trash2 size={13} aria-hidden="true" />
+                          </button>
                         </span>
                       )}
                     </div>
@@ -2616,6 +2641,11 @@ export default function UpdatesPage() {
               {activeCategory !== NO_CATEGORY && (
                 <button type="button" className="icon-btn" onClick={() => renameCategory(activeCategory)} aria-label="Rinomina categoria" title="Rinomina">
                   <Pencil size={16} aria-hidden="true" />
+                </button>
+              )}
+              {activeCategory !== NO_CATEGORY && (
+                <button type="button" className="icon-btn icon-btn-danger" onClick={() => deleteCategory(activeCategory)} aria-label="Elimina categoria con fonti e aggiornamenti" title="Elimina categoria (fonti + aggiornamenti)">
+                  <Trash2 size={16} aria-hidden="true" />
                 </button>
               )}
             </div>
