@@ -311,16 +311,25 @@ export async function bulkUpdateBookmarks(dto: BulkUpdateBookmarksDto, userId: s
   return { count };
 }
 
-/** Soft delete: setta deletedAt, il record rimane nel DB. */
+/** Soft delete: setta deletedAt, il record rimane nel DB.
+ *  Elimina anche le fonti di monitoraggio nate da questo segnalibro e, a cascata,
+ *  i loro Aggiornamenti (WatchItem/WatchItemTag/WatchCheck via onDelete: Cascade). */
 export async function softDeleteBookmark(id: string, userId: string) {
   await assertExists(id, userId);
-  return prisma.bookmark.update({ where: { id }, data: { deletedAt: new Date() } });
+  return prisma.$transaction(async (tx) => {
+    await tx.watchSource.deleteMany({ where: { bookmarkId: id, userId } });
+    return tx.bookmark.update({ where: { id }, data: { deletedAt: new Date() } });
+  });
 }
 
-/** Hard delete: rimozione definitiva (usato da admin o su richiesta esplicita). */
+/** Hard delete: rimozione definitiva (usato da admin o su richiesta esplicita).
+ *  Rimuove anche le fonti del segnalibro e i relativi Aggiornamenti (cascata). */
 export async function hardDeleteBookmark(id: string, userId: string) {
   await assertExists(id, userId);
-  return prisma.bookmark.delete({ where: { id } });
+  return prisma.$transaction(async (tx) => {
+    await tx.watchSource.deleteMany({ where: { bookmarkId: id, userId } });
+    return tx.bookmark.delete({ where: { id } });
+  });
 }
 
 /** Lista i bookmark nel cestino (deletedAt != null). */
