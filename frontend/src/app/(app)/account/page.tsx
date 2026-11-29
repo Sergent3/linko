@@ -1,14 +1,23 @@
 'use client';
 
 import { FormEvent, useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Laptop, LogOut, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Laptop, LogOut, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useUI } from '@/components/ui/UIProvider';
-import { auth as authApi } from '@/lib/api';
-import type { SessionInfo } from '@/types/api';
+import { auth as authApi, watchApi } from '@/lib/api';
+import type { AiStatus, SessionInfo } from '@/types/api';
 
 const fmtDate = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const fmtFull = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', year: 'numeric' });
+
+/** Credito formattato nella valuta del provider (USD, CNY…). */
+function fmtCredit(b: { currency: string; total: number }): string {
+  try {
+    return new Intl.NumberFormat('it-IT', { style: 'currency', currency: b.currency }).format(b.total);
+  } catch {
+    return `${b.total.toFixed(2)} ${b.currency}`;
+  }
+}
 
 /** "Chrome · Windows" dallo User-Agent grezzo (null per le sessioni precedenti a questa funzione) */
 function deviceOf(ua: string | null): string {
@@ -39,6 +48,22 @@ export default function AccountPage() {
   const [pwLoading, setPwLoading] = useState(false);
 
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null);
+
+  const [ai, setAi] = useState<AiStatus | null>(null);
+  const [aiLoading, setAiLoading] = useState(true);
+
+  const loadAi = useCallback(async () => {
+    setAiLoading(true);
+    try {
+      setAi(await watchApi.aiStatus());
+    } catch {
+      setAi(null);
+    } finally {
+      setAiLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { loadAi(); }, [loadAi]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -121,6 +146,61 @@ export default function AccountPage() {
         <p className="text-sm text-fg-muted">
           {user?.email && <>Accesso come <strong className="text-fg-strong">{user.email}</strong>.</>}
         </p>
+
+        {/* ── AI e credito ── */}
+        <section className="card p-5" aria-labelledby="ai-h">
+          <div className="flex items-center gap-2 mb-1">
+            <h2 id="ai-h" className="text-sm font-semibold text-fg-strong flex items-center gap-2 flex-1">
+              <Sparkles size={16} className="text-accent-text" aria-hidden="true" /> AI e credito
+            </h2>
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm"
+              onClick={loadAi}
+              disabled={aiLoading}
+              aria-label="Aggiorna il saldo"
+              title="Aggiorna il saldo"
+            >
+              {aiLoading
+                ? <span className="spinner" style={{ width: 13, height: 13 }} aria-hidden="true" />
+                : <RefreshCw size={14} aria-hidden="true" />}
+            </button>
+          </div>
+          <p className="text-xs text-fg-muted mb-4">
+            Usata per i concetti della ricerca, «cerca simili», i riassunti e il tagging.
+          </p>
+          {aiLoading && !ai ? (
+            <div className="flex justify-center py-4"><div className="spinner" aria-label="Caricamento…" /></div>
+          ) : !ai ? (
+            <p className="text-sm text-fg-muted">Stato dell&apos;AI non disponibile al momento.</p>
+          ) : (
+            <dl className="flex flex-col gap-2 text-sm">
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-fg-muted">Tipo</dt>
+                <dd className="text-fg-strong font-medium">{ai.provider}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-fg-muted">Modello</dt>
+                <dd className="text-fg-strong font-medium">{ai.model}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-fg-muted">Credito residuo</dt>
+                <dd className="font-semibold">
+                  {!ai.configured
+                    ? <span className="text-fg-muted">AI non configurata</span>
+                    : ai.balance
+                      ? <span className="text-fg-strong">{fmtCredit(ai.balance)}</span>
+                      : <span className="text-fg-muted">non disponibile{ai.error ? ` (${ai.error})` : ''}</span>}
+                </dd>
+              </div>
+              {ai.configured && ai.available === false && (
+                <p className="text-xs" role="alert" style={{ color: 'var(--danger)' }}>
+                  Account AI non disponibile: credito esaurito o chiave non valida.
+                </p>
+              )}
+            </dl>
+          )}
+        </section>
 
         {/* ── Cambio password ── */}
         <section className="card p-5" aria-labelledby="pw-h">

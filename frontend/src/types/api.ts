@@ -207,6 +207,17 @@ export interface WatchItem {
 
 export interface ItemTag { id: string; name: string }
 
+/** Stato dell'AI usata da Linko (DeepSeek): tipo, modello e credito residuo. */
+export interface AiStatus {
+  provider: string;
+  model: string;
+  configured: boolean;
+  balance: { currency: string; total: number } | null;
+  available: boolean | null;
+  error?: string;
+  checkedAt: string;
+}
+
 /** "Cerca simili": un aggiornamento sullo stesso tema, con quanti soggetti dell'articolo condivide. */
 export interface SimilarItem extends WatchItem { shared: number }
 export interface SimilarResponse {

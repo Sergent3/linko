@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import * as service from './watch.service';
 import * as itemTags from './item-tags';
+import { getAiStatus } from './ai-status';
 import {
   addItemTagSchema,
   createDomainMoveSchema,
@@ -164,6 +165,13 @@ watchRouter.get('/items', async (req, res, next) => {
 watchRouter.get('/magazine', async (req, res, next) => {
   try {
     res.json(await service.magazine(magazineSchema.parse(req.query), req.user.id, reveal(req)));
+  } catch (err) { next(err); }
+});
+
+// Stato dell'AI (DeepSeek): tipo, modello e credito residuo
+watchRouter.get('/ai-status', async (_req, res, next) => {
+  try {
+    res.json(await getAiStatus());
   } catch (err) { next(err); }
 });
 

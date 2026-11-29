@@ -14,6 +14,7 @@ import type {
   SearchChip,
   WatchItemContent,
   SimilarResponse,
+  AiStatus,
   MagazineResponse,
   NotificationSettings,
   WatchItemListResponse,
@@ -479,6 +480,9 @@ export const watchApi = {
 
   /** Post o articolo da leggere nell'anteprima. */
   itemContent: (id: string) => request<WatchItemContent>(`/watch/items/${id}/content`),
+
+  /** Stato dell'AI (DeepSeek): tipo, modello e credito residuo. */
+  aiStatus: () => request<AiStatus>('/watch/ai-status'),
 
   /** "Cerca simili": gli altri aggiornamenti sullo stesso tema, ordinati per soggetti condivisi. */
   similar: (id: string, opts: { page?: number; limit?: number } = {}) => {
