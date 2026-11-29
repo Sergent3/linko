@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { watchApi } from '@/lib/api';
+import { translateTexts } from '@/lib/translate';
 import { asPaper, authorsLabel, sourceLabel } from '@/lib/paper';
 import type { WatchItem } from '@/types/api';
 
@@ -19,13 +20,32 @@ function excerpt(text: string): string {
 export default function WeekList({ sourceId, onOpen }: { sourceId: string; onOpen: (item: WatchItem) => void }) {
   const [rows, setRows] = useState<WatchItem[] | null>(null);
   const [error, setError] = useState('');
+  // Titoli tradotti in italiano (solo quelli senza traduzione già salvata)
+  const [titles, setTitles] = useState<Map<string, string>>(new Map());
 
   useEffect(() => {
     let cancel = false;
     setRows(null);
     setError('');
+    setTitles(new Map());
     watchApi.sourceWeek(sourceId)
-      .then((res) => { if (!cancel) setRows(res.data); })
+      .then((res) => {
+        if (cancel) return;
+        setRows(res.data);
+        const todo = res.data.filter((r) => !r.titleIt);
+        if (todo.length > 0) {
+          translateTexts(todo.map((r) => r.title), 'it')
+            .then(({ texts }) => {
+              if (cancel) return;
+              setTitles((prev) => {
+                const next = new Map(prev);
+                todo.forEach((r, i) => { if (texts[i]) next.set(r.id, texts[i]); });
+                return next;
+              });
+            })
+            .catch(() => { /* traduzione non disponibile: resta il titolo originale */ });
+        }
+      })
       .catch((err: Error) => { if (!cancel) setError(err.message); });
     return () => { cancel = true; };
   }, [sourceId]);
@@ -57,7 +77,7 @@ export default function WeekList({ sourceId, onOpen }: { sourceId: string; onOpe
                     {paper && <span>{sourceLabel(paper.source)}{paper.id ? ` · ${paper.id}` : ''}</span>}
                     {paper && paper.categories.length > 0 && <span>{paper.categories.slice(0, 3).join(' · ')}</span>}
                   </span>
-                  <span className="week-title">{item.title}</span>
+                  <span className="week-title">{item.titleIt || titles.get(item.id) || item.title}</span>
                   {paper && paper.authors.length > 0 && <span className="week-authors">{authorsLabel(paper.authors)}</span>}
                   {paper && <span className="week-abstract">{excerpt(paper.abstract)}</span>}
                 </button>
