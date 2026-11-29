@@ -14,8 +14,8 @@ import { encrypt, loadKey } from '../../utils/secret-box';
 import { cleanUserAgent, CookieInputError, domainOf, parseCookieInput, type ParsedCookies } from './cookies';
 import { sanitizeContent } from './content';
 import { forgetFailures, handedOff } from '../extension/extension.service';
-import { bestTier, findMatches, hasQuotes } from './search';
-import { expandQuery, articleSubject } from './search-expand';
+import { anyOf, bestTier, findMatches, hasQuotes, keywords } from './search';
+import { expandQuery } from './search-expand';
 import { packSummary, plainText, summarize, summarizeBrief, unpackSummary } from './summary';
 import { publicImage, rewriteOnionImages } from '../../lib/onion-image';
 import { TAG_SELECT, chipSearch, flatTags, listSearchChips } from './item-tags';
@@ -730,15 +730,78 @@ export async function getItem(id: string, userId: string) {
 }
 
 /**
- * "Cerca simili": il soggetto dell'articolo da dare alla ricerca, così si trovano gli altri
- * articoli sullo stesso tema (non il titolo identico, che è unico). Dal titolo e dalla sua
- * traduzione, perché il soggetto può essere nominato in una lingua sola.
+ * "Cerca simili": gli altri aggiornamenti che trattano lo stesso tema di questo articolo.
+ * Un articolo non ha un titolo in comune con un altro, ma ha dei soggetti: dai concetti del
+ * titolo (DeepSeek), si cercano gli articoli che ne condividono di più e si ordinano per quanti
+ * ne condividono. Cercare un solo soggetto era troppo largo (un concetto generico pesca tutto)
+ * o troppo stretto (una forma rara pesca zero): qui conta la sovrapposizione.
  */
-export async function itemSubject(id: string, userId: string) {
+export async function similarItems(
+  id: string,
+  dto: { page: number; limit: number },
+  userId: string,
+  revealHidden = false,
+) {
   const item = await assertItem(id, userId);
   const text = [item.title, item.titleIt].filter(Boolean).join(' . ');
-  const q = await articleSubject(text);
-  return { q, title: item.title };
+  let concepts = await expandQuery(text);
+  // Senza il modello: ogni parola chiave del titolo vale come un concetto a sé
+  if (!concepts?.length) concepts = keywords(text, 4).map((k) => [k]);
+  const meta = {
+    page: dto.page,
+    limit: dto.limit,
+    total: 0,
+    totalPages: 0,
+    similar: { title: item.title, subjects: concepts.map((c) => c[0]) },
+  };
+  if (!concepts.length) return { data: [], meta };
+
+  // Quanti concetti dell'articolo compaiono in ciascun altro aggiornamento (titolo, traduzione, URL)
+  const hay = Prisma.sql`(i.title || ' ' || coalesce(i."titleIt", '') || ' ' || i.url)`;
+  const perConcept = concepts.map((forms) => Prisma.sql`(CASE WHEN ${hay} ~* ${anyOf(forms)} THEN 1 ELSE 0 END)`);
+  const shared = Prisma.join(perConcept, ' + ');
+  const anyPattern = concepts.map(anyOf).join('|');
+  const rows = await prisma.$queryRaw<{ id: string; shared: number }[]>(Prisma.sql`
+    SELECT i.id, (${shared}) AS shared
+    FROM "WatchItem" i
+    WHERE i."userId" = ${userId} AND i."isHidden" = false AND i.id <> ${item.id}
+      AND ${hay} ~* ${anyPattern}
+    ORDER BY i."listedAt" DESC
+    LIMIT 5000`);
+
+  // Simile = condivide il tema, non una sola parola: con due o più concetti ne servono almeno due
+  const floor = concepts.length >= 2 ? 2 : 1;
+  const scored = rows
+    .map((r) => ({ id: String(r.id), shared: Number(r.shared) }))
+    .filter((r) => r.shared >= floor);
+  if (scored.length === 0) return { data: [], meta };
+
+  // Solo gli aggiornamenti visibili (fonti spente, categorie escluse e sezioni nascoste fuori)
+  const base: Prisma.WatchItemWhereInput = { userId, isHidden: false, ...(await scopeFor(userId, {}, revealHidden)) };
+  const visible = new Set(
+    (await prisma.watchItem.findMany({ where: { ...base, id: { in: scored.map((s) => s.id) } }, select: { id: true } })).map((r) => r.id),
+  );
+  // Ordine: più concetti condivisi prima; a parità resta il più recente (SQL già per listedAt desc, sort stabile)
+  const ordered = scored.filter((s) => visible.has(s.id)).sort((a, b) => b.shared - a.shared);
+  // Via i doppioni: la stessa notizia arriva da più fonti/locali (Google News) con titolo identico
+  const titleById = new Map(
+    (await prisma.watchItem.findMany({ where: { id: { in: ordered.map((s) => s.id) } }, select: { id: true, title: true } }))
+      .map((r) => [r.id, r.title.toLowerCase().replace(/\s+/g, ' ').trim()]),
+  );
+  const seenTitle = new Set<string>();
+  const kept = ordered.filter((s) => {
+    const t = titleById.get(s.id);
+    if (!t) return true;
+    if (seenTitle.has(t)) return false;
+    seenTitle.add(t);
+    return true;
+  });
+  const total = kept.length;
+  const pageIds = kept.slice((dto.page - 1) * dto.limit, (dto.page - 1) * dto.limit + dto.limit);
+  const rowsFull = await prisma.watchItem.findMany({ where: { id: { in: pageIds.map((p) => p.id) } }, include: ITEM_SOURCE });
+  const byId = new Map(rowsFull.map((r) => [r.id, r]));
+  const data = pageIds.flatMap((p) => { const r = byId.get(p.id); return r ? [{ ...flatTags(r), shared: p.shared }] : []; });
+  return { data, meta: { ...meta, total, totalPages: Math.ceil(total / dto.limit) } };
 }
 
 export async function updateItem(id: string, dto: UpdateItemDto, userId: string) {

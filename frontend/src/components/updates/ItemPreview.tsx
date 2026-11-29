@@ -8,7 +8,7 @@ import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
 import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
 import { ItemTags } from '@/components/updates/SearchChips';
 import { ITEM_TAGGED_EVENT, OPEN_CHIP_EVENT, type ItemTaggedDetail } from '@/components/updates/SelectionTagger';
-import type { ItemTag, WatchItem, WatchItemContent } from '@/types/api';
+import type { ItemTag, SimilarItem, WatchItem, WatchItemContent } from '@/types/api';
 
 const fmtDate = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -33,8 +33,8 @@ interface Props {
   onClose: () => void;
   onSave: (item: WatchItem) => void;
   onMarkUnread: (item: WatchItem) => void;
-  /** Cerca il contenuto di questo articolo tra tutti gli altri aggiornamenti. */
-  onSearchSimilar?: (item: WatchItem) => void;
+  /** Apre un articolo simile nell'anteprima stessa (se assente, i simili aprono il sito). */
+  onOpenItem?: (item: WatchItem) => void;
 }
 
 /**
@@ -47,8 +47,12 @@ function backHere(): string {
   return typeof window === 'undefined' ? '/updates' : window.location.pathname + window.location.search;
 }
 
-export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkUnread, onSearchSimilar }: Props) {
+export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkUnread, onOpenItem }: Props) {
   const viewerAvailable = useViewerAvailable();
+  const [showSimilar, setShowSimilar] = useState(false);
+  const [similar, setSimilar] = useState<SimilarItem[] | null>(null);
+  const [similarLoading, setSimilarLoading] = useState(false);
+  const [similarError, setSimilarError] = useState('');
   const [content, setContent] = useState<WatchItemContent | null>(cache.get(item.id) ?? null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(!cache.has(item.id));
@@ -76,6 +80,14 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     setSummary(summaries.get(item.id) ?? null);
     setSummaryError('');
     setSummarizing(false);
+  }, [item.id]);
+
+  // Articoli simili: ripartono a ogni elemento, caricati alla prima apertura del pannello
+  useEffect(() => {
+    setShowSimilar(false);
+    setSimilar(null);
+    setSimilarError('');
+    setSimilarLoading(false);
   }, [item.id]);
 
   useEffect(() => {
@@ -144,6 +156,23 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     }
   }
 
+  async function toggleSimilar() {
+    if (showSimilar) { setShowSimilar(false); return; }
+    setShowSimilar(true);
+    if (similar || similarLoading) return;
+    const id = item.id;
+    setSimilarLoading(true);
+    setSimilarError('');
+    try {
+      const res = await watchApi.similar(id, { limit: 20 });
+      if (id === item.id) setSimilar(res.data);
+    } catch (err) {
+      if (id === item.id) setSimilarError((err as Error).message);
+    } finally {
+      if (id === item.id) setSimilarLoading(false);
+    }
+  }
+
   return (
     <aside className="item-preview" aria-label="Anteprima">
       <div className="item-preview-bar">
@@ -200,11 +229,16 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             <BookmarkPlus size={16} aria-hidden="true" />
           </button>
         )}
-        {onSearchSimilar && (
-          <button type="button" className="icon-btn" onClick={() => onSearchSimilar(item)} aria-label="Cerca articoli simili" title="Cerca il contenuto di questo articolo tra gli altri">
-            <Search size={16} aria-hidden="true" />
-          </button>
-        )}
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={toggleSimilar}
+          aria-pressed={showSimilar}
+          aria-label="Articoli simili"
+          title="Articoli simili: altri aggiornamenti sullo stesso tema"
+        >
+          <Search size={16} aria-hidden="true" style={showSimilar ? { color: 'var(--accent-text)' } : undefined} />
+        </button>
         <button type="button" className="icon-btn" onClick={() => onMarkUnread(item)} aria-label="Segna come non letto" title="Segna come non letto (m)">
           <Circle size={16} aria-hidden="true" />
         </button>
@@ -215,6 +249,45 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
 
       {/* data-tag-item: selezionando una parola del titolo o del testo la si può taggare */}
       <div className="item-preview-body" ref={bodyRef} data-tag-item={item.id}>
+        {showSimilar && (
+          <section className="item-similar" aria-label="Articoli simili">
+            <div className="item-similar-head">
+              <Search size={14} aria-hidden="true" />
+              <span className="flex-1">Articoli simili</span>
+              <button type="button" className="icon-btn icon-btn-sm" onClick={() => setShowSimilar(false)} aria-label="Nascondi gli articoli simili" title="Nascondi">
+                <X size={13} aria-hidden="true" />
+              </button>
+            </div>
+            {similarLoading && <p className="text-xs text-fg-muted mt-2" role="status">Cerco altri aggiornamenti sullo stesso tema…</p>}
+            {similarError && <p className="text-xs mt-2" role="alert" style={{ color: 'var(--danger)' }}>Ricerca non riuscita: {similarError}</p>}
+            {similar && !similarLoading && similar.length === 0 && (
+              <p className="text-xs text-fg-muted mt-2">Nessun altro aggiornamento sullo stesso tema.</p>
+            )}
+            {similar && similar.length > 0 && (
+              <ul className="item-similar-list">
+                {similar.map((s) => (
+                  <li key={s.id}>
+                    <a
+                      href={s.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`${s.source.name} · ${s.shared} ${s.shared === 1 ? 'soggetto' : 'soggetti'} in comune`}
+                      onClick={(e) => {
+                        if (onOpenItem && e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+                          e.preventDefault();
+                          onOpenItem(s);
+                        }
+                      }}
+                    >
+                      <span className="item-similar-title">{s.titleIt || s.title}</span>
+                      <span className="item-similar-src">{s.source.name}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
         <h2 className="text-lg font-semibold text-fg-strong leading-snug">
           <a href={item.url} target="_blank" rel="noopener noreferrer" className="hover:underline" draggable={false}>{heading}</a>
         </h2>

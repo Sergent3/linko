@@ -207,6 +207,20 @@ export interface WatchItem {
 
 export interface ItemTag { id: string; name: string }
 
+/** "Cerca simili": un aggiornamento sullo stesso tema, con quanti soggetti dell'articolo condivide. */
+export interface SimilarItem extends WatchItem { shared: number }
+export interface SimilarResponse {
+  data: SimilarItem[];
+  meta: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    /** L'articolo di partenza e i suoi soggetti (prima forma di ogni concetto). */
+    similar: { title: string; subjects: string[] };
+  };
+}
+
 /** Chip di ricerca: un tag che cerca la sua parola in tutti gli aggiornamenti; tagged = articoli taggati a mano. */
 export interface SearchChip extends ItemTag { tagged: number }
 

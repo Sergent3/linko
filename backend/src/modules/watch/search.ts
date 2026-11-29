@@ -118,7 +118,7 @@ export interface SearchMatch {
 }
 
 /** Un concetto si trova con una qualunque delle sue forme. */
-const anyOf = (forms: string[]) => `(?:${forms.map(termPattern).join('|')})`;
+export const anyOf = (forms: string[]) => `(?:${forms.map(termPattern).join('|')})`;
 
 /** Elementi dell'utente che corrispondono ad almeno metà delle parole di una delle frasi. */
 export async function findMatches(

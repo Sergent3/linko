@@ -13,6 +13,7 @@ import type {
   ItemTag,
   SearchChip,
   WatchItemContent,
+  SimilarResponse,
   MagazineResponse,
   NotificationSettings,
   WatchItemListResponse,
@@ -479,8 +480,14 @@ export const watchApi = {
   /** Post o articolo da leggere nell'anteprima. */
   itemContent: (id: string) => request<WatchItemContent>(`/watch/items/${id}/content`),
 
-  /** "Cerca simili": il soggetto dell'articolo da cercare tra gli altri aggiornamenti. */
-  itemSubject: (id: string) => request<{ q: string | null; title: string }>(`/watch/items/${id}/subject`),
+  /** "Cerca simili": gli altri aggiornamenti sullo stesso tema, ordinati per soggetti condivisi. */
+  similar: (id: string, opts: { page?: number; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.page) params.set('page', String(opts.page));
+    if (opts.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return request<SimilarResponse>(`/watch/items/${id}/similar${qs ? `?${qs}` : ''}`);
+  },
 
   magazine: (opts: { days?: number; limit?: number; perSource?: number; category?: string; order?: 'rare' | 'busy' | 'recent'; q?: string; qAlt?: string; tagId?: string } = {}) => {
     const params = new URLSearchParams();

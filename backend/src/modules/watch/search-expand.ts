@@ -1,7 +1,6 @@
 import { createHash } from 'crypto';
 import { config } from '../../config';
 import { redis } from '../../lib/redis';
-import { keywords } from './search';
 
 /**
  * Frase di ricerca → concetti, ciascuno con le forme in cui compare nei titoli (DeepSeek):
@@ -87,20 +86,4 @@ export async function expandQuery(q: string): Promise<string[][] | null> {
   }
   await redis.set(key, JSON.stringify(concepts), 'EX', concepts ? TTL_S : FAIL_TTL_S).catch(() => undefined);
   return concepts;
-}
-
-/**
- * Soggetto principale di un articolo (per "cerca simili"): dal titolo, il concetto portante nella
- * sua forma più specifica (es. "eurofighter typhoon"), così la ricerca trova gli altri articoli sullo
- * stesso tema e non il titolo identico. Se il modello non risponde, le parole chiave più lunghe del
- * titolo. null se non c'è un soggetto utile (titolo vuoto o solo parole generiche).
- */
-export async function articleSubject(text: string): Promise<string | null> {
-  const concepts = await expandQuery(text);
-  if (concepts?.length) {
-    const first = [...concepts[0]].sort((a, b) => b.length - a.length)[0];
-    if (first) return first;
-  }
-  const kw = keywords(text, 2);
-  return kw.length ? kw.join(' ') : null;
 }

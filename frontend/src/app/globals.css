@@ -1202,6 +1202,40 @@ h1, h2, h3 { text-wrap: balance; }
 .item-summary li { font-size: 14px; line-height: 1.5; color: var(--text); margin: 4px 0; }
 .item-summary-conclusion { font-size: 14px; line-height: 1.5; color: var(--text); margin: 10px 0 0; padding-top: 8px; border-top: 1px solid var(--border); }
 .item-summary-conclusion strong { color: var(--accent-text); }
+
+/* Pannello "Articoli simili": altri aggiornamenti sullo stesso tema */
+.item-similar {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.item-similar-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+.item-similar-head .icon-btn { width: 24px; height: 24px; }
+.item-similar-list { margin: 8px 0 0; padding: 0; list-style: none; }
+.item-similar-list li { margin: 0; }
+.item-similar-list li + li { border-top: 1px solid var(--border); }
+.item-similar-list a {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 4px;
+  text-decoration: none;
+  border-radius: 6px;
+}
+.item-similar-list a:hover { background: var(--surface-hover, rgba(127,127,127,0.08)); }
+.item-similar-title { font-size: 13px; line-height: 1.4; color: var(--text); }
+.item-similar-list a:hover .item-similar-title { text-decoration: underline; }
+.item-similar-src { font-size: 11px; color: var(--text-faint); }
 /* Finestra "Riassunto" rapido (SummaryModal) */
 .summary-modal-head { font-size: 13px; font-weight: 600; color: var(--text-strong); margin: 0 0 12px; line-height: 1.35; }
 .summary-modal-lead { font-size: 15px; font-weight: 500; line-height: 1.55; color: var(--text); margin: 0 0 10px; padding-left: 10px; border-left: 3px solid var(--accent); }

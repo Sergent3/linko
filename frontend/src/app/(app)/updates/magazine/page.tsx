@@ -54,10 +54,6 @@ function isNewSource(createdAt: string | undefined): boolean {
   return Number.isFinite(t) && Date.now() - t < NEW_SOURCE_MS;
 }
 
-/** Frase da cercare tra gli altri articoli: il titolo (tradotto se c'è) fino al primo separatore. */
-function similarPhrase(item: WatchItem): string {
-  return (item.titleIt || item.title || '').split(/\s[|\-–—]\s/)[0].trim().slice(0, 120);
-}
 
 /** Indirizzo della rivista con argomento e ricerca (Indietro torna alla vista precedente). */
 function magazineUrl(cat: string | null, q: string | null, tag?: ItemTag | null): string {
@@ -741,22 +737,6 @@ export default function MagazinePage() {
     return set;
   }, [allSources]);
 
-  /** "Cerca simili": cerca il soggetto dell'articolo (non il titolo intero) tra tutti gli altri. */
-  const searchSimilar = useCallback(async (it: WatchItem) => {
-    let phrase = '';
-    try { phrase = (await watchApi.itemSubject(it.id)).q?.trim() ?? ''; }
-    catch { /* soggetto non disponibile: si ripiega sul titolo */ }
-    if (!phrase) phrase = similarPhrase(it);
-    if (!phrase) return;
-    setPreview(null);
-    setTag(null);
-    setSections(null);
-    setQuery(phrase);
-    setTopic(null);
-    window.history.pushState(null, '', magazineUrl(null, phrase));
-    setQ(phrase);
-    window.scrollTo({ top: 0 });
-  }, []);
 
   // Siti con aggiornamenti (non letti) nella categoria scelta, più carichi prima. Solo con una
   // categoria specifica aperta (non in «Tutti», non durante una ricerca o la vista di una fonte).
@@ -1230,7 +1210,7 @@ export default function MagazinePage() {
           onClose={() => setPreview(null)}
           onSave={save}
           onMarkUnread={(it) => { setRead(it, false); setPreview(null); }}
-          onSearchSimilar={searchSimilar}
+          onOpenItem={openPreview}
         />
       )}
 

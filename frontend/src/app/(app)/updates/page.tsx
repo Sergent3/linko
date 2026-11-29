@@ -1473,32 +1473,6 @@ export default function UpdatesPage() {
     setPreviewId(null);
   }
 
-  /** Cerca il contenuto di un articolo tra tutti gli altri: azzera lo scope e usa il
-   *  titolo (prima parte, senza il nome del sito) come query, con espansione concetti. */
-  async function searchSimilar(it: WatchItem) {
-    // Il soggetto dell'articolo (dai concetti del titolo), non il titolo intero: due articoli
-    // non hanno lo stesso titolo, ma possono trattare lo stesso tema.
-    let q = '';
-    try {
-      q = (await watchApi.itemSubject(it.id)).q?.trim() ?? '';
-    } catch { /* soggetto non disponibile: si ripiega sul titolo */ }
-    if (!q) {
-      const base = (it.titleIt || it.title || '').trim();
-      q = (base.split(/\s[|\-–—]\s/)[0].trim() || base).slice(0, 120);
-    }
-    if (!q) return;
-    setPreviewId(null);
-    setActiveSource(null);
-    setActiveSite(null);
-    setActiveCategory(null);
-    setScopeCategory(null);
-    setOnlyUnread(false);
-    setActiveTag(null);
-    setCursorId(null);
-    setItemQuery(q);
-    setSearchQ(q);
-  }
-
   // Cambiando fonte (o sito/categoria) l'anteprima della fonte precedente si chiude
   useEffect(() => { setPreviewId(null); }, [activeSource, activeSite, activeCategory]);
 
@@ -2937,7 +2911,7 @@ export default function UpdatesPage() {
           onClose={closePreview}
           onSave={save}
           onMarkUnread={(it) => { setRead(it, false); closePreview(); }}
-          onSearchSimilar={searchSimilar}
+          onOpenItem={openPreview}
         />
       )}
     </div>

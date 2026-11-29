@@ -96,6 +96,12 @@ export const listItemsSchema = z.object({
   tagId: z.string().cuid().optional(),
 });
 
+// "Cerca simili": gli altri aggiornamenti sullo stesso tema, ordinati per soggetti condivisi
+export const similarSchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+});
+
 // Rivista: pochi elementi per fonte, le fonti che pubblicano meno per prime
 export const magazineSchema = z.object({
   days: z.coerce.number().int().min(1).max(7).default(1),

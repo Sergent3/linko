@@ -6,6 +6,7 @@ import {
   createDomainMoveSchema,
   createSourceSchema,
   listItemsSchema,
+  similarSchema,
   magazineSchema,
   previewSchema,
   readAllSchema,
@@ -237,10 +238,10 @@ watchRouter.get('/items/:id/content', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// "Cerca simili": il soggetto dell'articolo da passare alla ricerca degli altri aggiornamenti
-watchRouter.get('/items/:id/subject', async (req, res, next) => {
+// "Cerca simili": gli altri aggiornamenti sullo stesso tema, ordinati per soggetti condivisi
+watchRouter.get('/items/:id/similar', async (req, res, next) => {
   try {
-    res.json(await service.itemSubject(req.params.id, req.user.id));
+    res.json(await service.similarItems(req.params.id, similarSchema.parse(req.query), req.user.id, reveal(req)));
   } catch (err) { next(err); }
 });
 
