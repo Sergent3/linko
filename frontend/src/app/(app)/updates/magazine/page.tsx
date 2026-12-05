@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileDown, FileText, LayoutList, MonitorSmartphone, RefreshCw, Search, X } from 'lucide-react';
+import { BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileDown, FileText, GraduationCap, LayoutList, MonitorSmartphone, RefreshCw, Search, X } from 'lucide-react';
 import ItemPreview from '@/components/updates/ItemPreview';
 import WeekList from '@/components/updates/WeekList';
+import { PillScroller } from '@/components/updates/PillScroller';
 import SearchChips, { ItemTags } from '@/components/updates/SearchChips';
 import { ITEM_TAGGED_EVENT, ITEM_UNTAGGED_EVENT, OPEN_CHIP_EVENT, hasTextSelection, type ItemTaggedDetail, type ItemUntaggedDetail } from '@/components/updates/SelectionTagger';
 import SummaryModal from '@/components/updates/SummaryModal';
@@ -187,80 +187,29 @@ function Favicon({ site }: { site: string }) {
  * Una riga sola che scorre in orizzontale (rotella, frecce, dito), fissa in cima con la barra.
  * Gli argomenti senza niente da leggere vanno in fondo; quello scelto resta in vista. */
 function TopicIndex({ topics, topic, onChoose, searching }: { topics: MagazineTopic[]; topic: string | null | undefined; onChoose: (key: string | null) => void; searching: boolean }) {
-  const ref = useRef<HTMLElement>(null);
-  const [edges, setEdges] = useState({ start: false, end: false });
   const ordered = useMemo(() => [...topics.filter((t) => t.total > 0), ...topics.filter((t) => t.total === 0)], [topics]);
   const allTotal = useMemo(() => topics.reduce((n, t) => n + (t.hiddenFromAll ? 0 : t.total), 0), [topics]);
 
-  const update = useCallback(() => {
-    const el = ref.current;
-    if (!el) return;
-    const start = el.scrollLeft > 4;
-    const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
-    setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
-  }, []);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    // Rotella verticale del mouse: scorre gli argomenti invece della pagina
-    const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX) || el.scrollWidth <= el.clientWidth) return;
-      e.preventDefault();
-      el.scrollLeft += e.deltaY;
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => { ro.disconnect(); el.removeEventListener('wheel', onWheel); };
-  }, [update]);
-
-  // Argomento scelto (anche da un titolo di sezione o da Indietro): la sua pillola in vista
-  useEffect(() => {
-    const el = ref.current;
-    const pill = el?.querySelector<HTMLElement>('[aria-pressed="true"]');
-    if (!el || !pill) return;
-    const left = pill.offsetLeft - el.offsetLeft;
-    if (left < el.scrollLeft + 40 || left + pill.offsetWidth > el.scrollLeft + el.clientWidth - 40) {
-      el.scrollTo({ left: left - (el.clientWidth - pill.offsetWidth) / 2, behavior: 'smooth' });
-    }
-  }, [topic, ordered]);
-
-  const page = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * ref.current.clientWidth * 0.75, behavior: 'smooth' });
-
   return (
-    <div className="mag-index-wrap">
-      {edges.start && (
-        <button type="button" className="mag-index-arrow is-start" onClick={() => page(-1)} aria-label="Argomenti precedenti" tabIndex={-1}>
-          <ChevronLeft size={16} aria-hidden="true" />
+    <PillScroller label="Argomenti" prevLabel="Argomenti precedenti" nextLabel="Altri argomenti" watch={`${topic ?? ''}:${ordered.length}`}>
+      <button type="button" className="pill" aria-pressed={topic === null} onClick={() => onChoose(null)}>
+        Tutti
+        <span className="mag-pill-count">{allTotal}</span>
+      </button>
+      {ordered.map((t) => (
+        <button
+          key={keyOf(t.category)}
+          type="button"
+          className={`pill ${t.total === 0 ? 'is-quiet' : ''}`}
+          aria-pressed={topic === keyOf(t.category)}
+          onClick={() => onChoose(keyOf(t.category))}
+          title={t.total === 0 ? (searching ? 'Nessun risultato in questo argomento' : 'Niente da leggere nel periodo scelto') : `${t.total} ${searching ? (t.total === 1 ? 'risultato' : 'risultati') : 'da leggere'}${t.hiddenFromAll ? ' · escluso da «Tutti»' : ''}`}
+        >
+          {t.category ?? 'Senza categoria'}
+          {t.total > 0 && <span className="mag-pill-count">{t.total}</span>}
         </button>
-      )}
-      <nav ref={ref} className="mag-index" aria-label="Argomenti" onScroll={update}>
-        <button type="button" className="pill" aria-pressed={topic === null} onClick={() => onChoose(null)}>
-          Tutti
-          <span className="mag-pill-count">{allTotal}</span>
-        </button>
-        {ordered.map((t) => (
-          <button
-            key={keyOf(t.category)}
-            type="button"
-            className={`pill ${t.total === 0 ? 'is-quiet' : ''}`}
-            aria-pressed={topic === keyOf(t.category)}
-            onClick={() => onChoose(keyOf(t.category))}
-            title={t.total === 0 ? (searching ? 'Nessun risultato in questo argomento' : 'Niente da leggere nel periodo scelto') : `${t.total} ${searching ? (t.total === 1 ? 'risultato' : 'risultati') : 'da leggere'}${t.hiddenFromAll ? ' · escluso da «Tutti»' : ''}`}
-          >
-            {t.category ?? 'Senza categoria'}
-            {t.total > 0 && <span className="mag-pill-count">{t.total}</span>}
-          </button>
-        ))}
-      </nav>
-      {edges.end && (
-        <button type="button" className="mag-index-arrow is-end" onClick={() => page(1)} aria-label="Altri argomenti" tabIndex={-1}>
-          <ChevronRight size={16} aria-hidden="true" />
-        </button>
-      )}
-    </div>
+      ))}
+    </PillScroller>
   );
 }
 
@@ -289,6 +238,9 @@ interface CardProps {
 }
 
 function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead, onSave, onHide, onSummary, onOpenTag, onUntag, onSource, isNew, onSimilar }: CardProps) {
+  const ui = useUI();
+  const [pdfBusy, setPdfBusy] = useState(false);
+  useEffect(() => { setPdfBusy(false); }, [item.id]);
   const paper = asPaper(item.paper);
   // Un paper non ha copertina: non si va a cercare l'og:image della pagina
   const [image, ref, imageFailed] = useCover(paper ? { ...item, image: null, imageCheckedAt: item.imageCheckedAt ?? item.listedAt } : item);
@@ -366,9 +318,23 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
               </button>
             )}
             {paper?.pdfUrl && (
-              <a href={paper.pdfUrl} className="icon-btn icon-btn-sm" target="_blank" rel="noopener noreferrer" onClick={() => onRead(item, true)} aria-label="Apri il PDF" title="Apri il PDF sul dispositivo">
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                disabled={pdfBusy}
+                aria-label="Scarica il PDF"
+                title="Scarica il PDF"
+                onClick={() => {
+                  if (pdfBusy) return;
+                  setPdfBusy(true);
+                  watchApi.downloadItemPdf(item.id, (message) => ui.toast(message, { kind: 'error' }))
+                    .then(() => onRead(item, true))
+                    .catch((err: unknown) => ui.toast(err instanceof Error ? err.message : 'Non riesco a scaricare il PDF', { kind: 'error' }))
+                    .finally(() => setPdfBusy(false));
+                }}
+              >
                 <FileDown size={14} aria-hidden="true" />
-              </a>
+              </button>
             )}
             {viewerAvailable && (
               <a href={viewerItemHref(item.id, '/updates/magazine')} className="icon-btn icon-btn-sm" onClick={openViewer} aria-label="Apri nel viewer remoto" title="Apri nel viewer remoto">
@@ -404,7 +370,6 @@ function Card({ item, now, lead, translation, onMore, searching, onOpen, onRead,
 
 export default function MagazinePage() {
   const ui = useUI();
-  const router = useRouter();
   // Elenco fonti (con i non letti) per mostrare, nella categoria scelta, i siti che hanno aggiornamenti
   const [allSources, setAllSources] = useState<WatchSource[]>([]);
   const [days, setDays] = useState<number | null>(null);
@@ -418,8 +383,9 @@ export default function MagazinePage() {
   const [q, setQ] = useState<string | null>(null);
   // Chip di ricerca aperta: q ne tiene il nome (per i testi), la richiesta usa il tag
   const [tag, setTag] = useState<ItemTag | null>(null);
-  // Vista di una fonte (?src=…): tutti i suoi articoli, sopra la rivista che resta in memoria
+  // Vista di una fonte (?src=…) o di un sito (?site=…): gli articoli restano nella rivista
   const [srcId, setSrcId] = useState<string | null>(null);
+  const [srcSite, setSrcSite] = useState<string | null>(null);
   const [srcItems, setSrcItems] = useState<MagazineItem[] | null>(null);
   const [srcTotal, setSrcTotal] = useState(0);
   const [srcPage, setSrcPage] = useState(1);
@@ -475,9 +441,12 @@ export default function MagazinePage() {
     const read = () => {
       const params = new URLSearchParams(window.location.search);
       const src = params.get('src');
+      const site = params.get('site');
       params.delete('src');
+      params.delete('site');
       const view = params.toString();
       setSrcId(src);
+      setSrcSite(src ? null : site);
       // Aperta o chiusa solo la vista della fonte: la rivista sotto resta com'è
       if (lastView === view) return;
       lastView = view;
@@ -653,6 +622,32 @@ export default function MagazinePage() {
     setRead(item, true);
   }
 
+  // Lettura continua: dal reader si va all'articolo prima/dopo seguendo l'ordine
+  // effettivo mostrato nella pagina (ordine DOM delle schede, qualunque sia il raggruppamento).
+  const mainRef = useRef<HTMLElement>(null);
+  const itemsById = useMemo(() => {
+    const m = new Map<string, WatchItem>();
+    for (const it of [...(sections ?? []).flatMap((s) => s.items), ...Object.values(extras).flat(), ...(srcItems ?? [])]) m.set(it.id, it);
+    return m;
+  }, [sections, extras, srcItems]);
+  const [navEnds, setNavEnds] = useState<{ prev: string | null; next: string | null }>({ prev: null, next: null });
+  useEffect(() => {
+    if (!preview) { setNavEnds({ prev: null, next: null }); return; }
+    const ids = Array.from(mainRef.current?.querySelectorAll<HTMLElement>('[data-tag-item]') ?? [])
+      .map((el) => el.dataset.tagItem)
+      .filter((id): id is string => !!id && itemsById.has(id));
+    const i = ids.indexOf(preview.id);
+    setNavEnds({ prev: i > 0 ? ids[i - 1] : null, next: i >= 0 && i < ids.length - 1 ? ids[i + 1] : null });
+  }, [preview, itemsById]);
+  function goToId(id: string | null) {
+    const it = id ? itemsById.get(id) : undefined;
+    if (!it) return;
+    openPreview(it);
+    requestAnimationFrame(() => {
+      mainRef.current?.querySelector<HTMLElement>(`[data-tag-item="${CSS.escape(it.id)}"]`)?.closest('.mag-card')?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
   // Tornando dal viewer: riapre l'anteprima dell'articolo che l'aveva aperto
   useEffect(() => {
     const it = takeViewerPreview();
@@ -693,43 +688,70 @@ export default function MagazinePage() {
     }
   }
 
+  /** Un solo passo di cronologia per la vista aperta: cambiare fonte sostituisce, non impila. */
+  function writeFocus(mutate: (url: URL) => void) {
+    const url = new URL(window.location.href);
+    mutate(url);
+    const href = url.pathname + url.search;
+    if (srcId || srcSite) window.history.replaceState(null, '', href);
+    else {
+      window.history.pushState(null, '', href);
+      srcPushed.current = true;
+    }
+    setPreview(null);
+  }
+
   /** Tutti gli articoli della fonte; Indietro (anche del browser) torna qui, alla stessa scheda. */
   function openSource(item: MagazineItem) {
     srcFrom.current = item;
-    srcBack.current = { y: window.scrollY, itemId: item.id };
-    const url = new URL(window.location.href);
-    url.searchParams.set('src', item.sourceId);
-    window.history.pushState(null, '', url.pathname + url.search);
-    srcPushed.current = true;
-    setPreview(null);
+    if (!srcId && !srcSite) srcBack.current = { y: window.scrollY, itemId: item.id };
+    writeFocus((url) => {
+      url.searchParams.set('src', item.sourceId);
+      url.searchParams.delete('site');
+    });
+    setSrcSite(null);
     setSrcId(item.sourceId);
   }
 
   // Apertura di una fonte dall'indice dei siti (senza una scheda di partenza)
   function openSourceById(sourceId: string) {
     srcFrom.current = null;
-    srcBack.current = { y: window.scrollY, itemId: '' };
-    const url = new URL(window.location.href);
-    url.searchParams.set('src', sourceId);
-    window.history.pushState(null, '', url.pathname + url.search);
-    srcPushed.current = true;
-    setPreview(null);
+    if (!srcId && !srcSite) srcBack.current = { y: window.scrollY, itemId: '' };
+    writeFocus((url) => {
+      url.searchParams.set('src', sourceId);
+      url.searchParams.delete('site');
+    });
+    setSrcSite(null);
     setSrcId(sourceId);
   }
 
-  /** Clic su un sito dell'indice: se ha una sola fonte la apre nella rivista, altrimenti va alla lista filtrata. */
+  /** Stesso host, più fonti: gli articoli restano nella rivista, non si esce verso la lista. */
+  function openSiteView(site: string) {
+    srcFrom.current = null;
+    if (!srcId && !srcSite) srcBack.current = { y: window.scrollY, itemId: '' };
+    writeFocus((url) => {
+      url.searchParams.delete('src');
+      url.searchParams.set('site', site);
+    });
+    setSrcId(null);
+    setSrcSite(site);
+  }
+
+  /** Clic su un sito dell'indice: una fonte sola, oppure tutte quelle dello stesso sito. */
   function openSite(site: string, sourceIds: string[]) {
     if (sourceIds.length === 1) openSourceById(sourceIds[0]);
-    else router.push(`/updates?site=${encodeURIComponent(site)}`);
+    else openSiteView(site);
   }
 
   function closeSource() {
-    // Arrivati qui da una scheda: si torna indietro nella cronologia; da un indirizzo diretto, si toglie ?src
+    // Arrivati qui da una scheda: si torna indietro nella cronologia; da un indirizzo diretto, si tolgono ?src e ?site
     if (srcPushed.current) { window.history.back(); return; }
     const url = new URL(window.location.href);
     url.searchParams.delete('src');
+    url.searchParams.delete('site');
     window.history.replaceState(null, '', url.pathname + url.search);
     setSrcId(null);
+    setSrcSite(null);
   }
 
   const loadSource = useCallback(async (id: string, page: number) => {
@@ -748,12 +770,28 @@ export default function MagazinePage() {
     }
   }, [ui]);
 
-  // Entrando nella vista della fonte: da capo, in cima; uscendo: la rivista torna dov'era
+  const loadSite = useCallback(async (site: string, page: number) => {
+    setSrcLoading(true);
+    try {
+      const res = await watchApi.items({ domain: site, page, limit: SOURCE_PAGE });
+      const rows = res.data.map((i) => ({ ...i, weekVolume: 0, sourceFresh: 0 }));
+      setSrcItems((prev) => (page === 1 || !prev ? rows : [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]));
+      setSrcTotal(res.meta.total);
+      setSrcPage(page);
+    } catch (err) {
+      ui.toast(`Articoli del sito non caricati: ${(err as Error).message}`, { kind: 'error' });
+    } finally {
+      setSrcLoading(false);
+    }
+  }, [ui]);
+
+  // Entrando nella vista della fonte o del sito: da capo, in cima; uscendo: la rivista torna dov'era
   useEffect(() => {
-    if (srcId) {
+    if (srcId || srcSite) {
       setSrcItems(null);
       window.scrollTo({ top: 0 });
-      loadSource(srcId, 1);
+      if (srcId) loadSource(srcId, 1);
+      else if (srcSite) loadSite(srcSite, 1);
       return;
     }
     srcPushed.current = false;
@@ -770,7 +808,7 @@ export default function MagazinePage() {
         if (r.bottom < 0 || r.top > window.innerHeight) card.scrollIntoView({ block: 'center' });
       }
     }));
-  }, [srcId, loadSource]);
+  }, [srcId, srcSite, loadSource, loadSite]);
 
   // Fonti dell'utente (con i non letti), per l'indice dei siti della categoria
   useEffect(() => { watchApi.sources().then(setAllSources).catch(() => { /* indice siti non disponibile */ }); }, []);
@@ -784,20 +822,22 @@ export default function MagazinePage() {
 
 
   // Siti con aggiornamenti (non letti) nella categoria scelta, più carichi prima. Solo con una
-  // categoria specifica aperta (non in «Tutti», non durante una ricerca o la vista di una fonte).
+  // categoria specifica aperta (non in «Tutti» e non durante una ricerca). Resta visibile anche
+  // mentre si guardano gli articoli di una fonte, così si può passare a un altro sito.
   const catSites = useMemo(() => {
-    if (srcId || q || topic == null) return [];
+    if (q || topic == null) return [];
     const bySite = new Map<string, { site: string; unread: number; ids: string[] }>();
     for (const s of allSources) {
       if (s.unreadCount <= 0 || keyOf(s.category) !== topic) continue;
       const site = siteOf(s.url);
+      if (!site || site.length < 3) continue;
       const g = bySite.get(site) ?? { site, unread: 0, ids: [] };
       g.unread += s.unreadCount;
       g.ids.push(s.id);
       bySite.set(site, g);
     }
     return [...bySite.values()].sort((a, b) => b.unread - a.unread);
-  }, [allSources, topic, srcId, q]);
+  }, [allSources, topic, q]);
 
   // Il tag tolto da una scheda arriva anche come evento (ITEM_UNTAGGED_EVENT): qui non serve altro
   const untag = () => {};
@@ -936,14 +976,16 @@ export default function MagazinePage() {
   const countWord = q ? 'risultati' : 'da leggere';
   // Ricerca da passare alla lista: la frase o la chip
   const listSearch = tag ? `tag=${encodeURIComponent(tag.id)}&tagName=${encodeURIComponent(tag.name)}` : `q=${encodeURIComponent(q ?? '')}`;
+  const focus = !!(srcId || srcSite);
+  const headSite = srcSite || (srcItems?.[0] ? siteOf(srcItems[0].url) : '');
 
   return (
     <div className={preview ? 'has-preview' : undefined}>
       <div className="updates-bar mag-sticky" ref={barRef}>
         <div className="toolbar mag-bar">
           <h1 className="page-title mr-2">Rivista</h1>
-          {/* Nella vista di una fonte periodo, ricerca e ordine non valgono */}
-          {!srcId && (<>
+          {/* Nella vista di una fonte o di un sito periodo, ricerca e ordine non valgono */}
+          {!focus && (<>
           <div className="tabs" role="tablist" aria-label="Periodo">
             {PERIODS.map((p) => (
               <button key={p.days} type="button" role="tab" className="tab" aria-selected={days === p.days} onClick={() => choosePeriod(p.days)}>{p.label}</button>
@@ -988,21 +1030,25 @@ export default function MagazinePage() {
           <button type="button" className="icon-btn" onClick={() => days !== null && topic !== undefined && load(days, topic, order, q, tag)} disabled={loading} aria-label="Aggiorna la rivista" title="Aggiorna la rivista">
             <RefreshCw size={16} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
           </button>
+          <Link href="/updates/papers" className="btn btn-secondary btn-sm" title="Paper: abstract e PDF, senza riassunto automatico">
+            <GraduationCap size={14} aria-hidden="true" />
+            <span className="hidden sm:inline">Paper</span>
+          </Link>
           <Link href="/updates" className="btn btn-secondary btn-sm" aria-label="Lista degli aggiornamenti" title="Lista degli aggiornamenti">
             <LayoutList size={14} aria-hidden="true" />
             <span className="hidden sm:inline">Lista</span>
           </Link>
         </div>
-        {!srcId && <SearchChips active={tag?.id ?? null} onPick={pickChip} />}
-        {!srcId && topics.length > 1 && <TopicIndex topics={topics} topic={topic} onChoose={chooseTopic} searching={!!q} />}
-        {/* Nella categoria scelta: i siti che hanno aggiornamenti; un tocco va dritto ai loro articoli */}
+        {!focus && <SearchChips active={tag?.id ?? null} onPick={pickChip} />}
+        {!focus && topics.length > 1 && <TopicIndex topics={topics} topic={topic} onChoose={chooseTopic} searching={!!q} />}
         {catSites.length > 0 && (
-          <nav className="mag-index mag-site-index" aria-label="Siti con aggiornamenti">
+          <PillScroller label="Siti con aggiornamenti" prevLabel="Siti precedenti" nextLabel="Altri siti" follow={topics.length > 1} watch={srcId ?? srcSite ?? ''} navClass="mag-site-index">
             {catSites.map((g) => (
               <button
                 key={g.site}
                 type="button"
                 className="pill"
+                aria-pressed={srcSite === g.site || (srcId != null && g.ids.includes(srcId))}
                 onClick={() => openSite(g.site, g.ids)}
                 title={`Vai agli aggiornamenti di ${g.site}`}
                 translate="no"
@@ -1012,33 +1058,32 @@ export default function MagazinePage() {
                 <span className="mag-pill-count">{g.unread}</span>
               </button>
             ))}
-          </nav>
+          </PillScroller>
         )}
       </div>
 
-      <main className="mag">
-        {srcId ? (
+      <main className="mag" ref={mainRef}>
+        {focus ? (
           <section className="mag-section mag-source-view" aria-busy={srcLoading}>
             <header className="mag-section-head">
               <button type="button" className="btn btn-secondary btn-sm" onClick={closeSource} title="Torna alla rivista, dov’eri">
                 <ChevronLeft size={14} aria-hidden="true" /> Indietro
               </button>
-              {srcItems && srcItems[0] && <Favicon site={siteOf(srcItems[0].url)} />}
-              <h2 className="truncate">{srcItems?.[0]?.source.name ?? srcFrom.current?.source.name ?? 'Fonte'}</h2>
+              {headSite && <Favicon site={headSite} />}
+              <h2 className="truncate">{srcSite ?? srcItems?.[0]?.source.name ?? srcFrom.current?.source.name ?? 'Fonte'}</h2>
               <span className="mag-count">
                 {srcItems ? `${srcTotal} ${srcTotal === 1 ? 'articolo' : 'articoli'}` : ''}
-                {srcFrom.current?.sourceId === srcId && ` · ${srcFrom.current.weekVolume} in 7 giorni`}
+                {srcId && srcFrom.current?.sourceId === srcId && ` · ${srcFrom.current.weekVolume} in 7 giorni`}
               </span>
               <span className="flex-1" />
-              <Link href={`/updates?source=${encodeURIComponent(srcId)}`} className="btn btn-ghost btn-sm" title="Apri la fonte nella lista">Lista</Link>
+              <Link href={srcId ? `/updates?source=${encodeURIComponent(srcId)}` : `/updates?site=${encodeURIComponent(srcSite ?? '')}`} className="btn btn-ghost btn-sm" title="Apri nella lista">Lista</Link>
             </header>
-            <WeekList sourceId={srcId} onOpen={openPreview} />
             {srcItems === null ? (
               <div className="mag-grid" aria-label="Caricamento">
                 {Array.from({ length: 6 }, (_, i) => <div key={i} className="mag-card mag-skeleton" />)}
               </div>
             ) : srcItems.length === 0 ? (
-              <div className="mag-empty"><p>Questa fonte non ha articoli.</p></div>
+              <div className="mag-empty"><p>{srcSite ? 'Questo sito non ha articoli.' : 'Questa fonte non ha articoli.'}</p></div>
             ) : (
               <div className="mag-grid">
                 {srcItems.map((item) => (
@@ -1053,8 +1098,9 @@ export default function MagazinePage() {
                     onSave={save}
                     onHide={hide}
                     onSummary={setSummaryFor}
-                    onOpenTag={(t) => { srcBack.current = null; setSrcId(null); pickChip(t); }}
+                    onOpenTag={(t) => { srcBack.current = null; setSrcId(null); setSrcSite(null); pickChip(t); }}
                     onUntag={untag}
+                    onSource={srcSite ? openSource : undefined}
                     onSimilar={openSimilar}
                   />
                 ))}
@@ -1062,11 +1108,12 @@ export default function MagazinePage() {
             )}
             {srcItems && srcItems.length < srcTotal && (
               <div className="mag-more">
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => loadSource(srcId, srcPage + 1)} disabled={srcLoading}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { if (srcId) loadSource(srcId, srcPage + 1); else if (srcSite) loadSite(srcSite, srcPage + 1); }} disabled={srcLoading}>
                   {srcLoading ? 'Carico…' : `Mostra altri ${Math.min(SOURCE_PAGE, srcTotal - srcItems.length)} (ne restano ${srcTotal - srcItems.length})`}
                 </button>
               </div>
             )}
+            {srcId && <WeekList sourceId={srcId} onOpen={openPreview} />}
           </section>
         ) : (<>
         {error && (
@@ -1262,6 +1309,10 @@ export default function MagazinePage() {
           onMarkUnread={(it) => { setRead(it, false); setPreview(null); }}
           onOpenItem={openPreview}
           initialSimilar={previewSimilar}
+          onPrev={() => goToId(navEnds.prev)}
+          onNext={() => goToId(navEnds.next)}
+          hasPrev={!!navEnds.prev}
+          hasNext={!!navEnds.next}
         />
       )}
 

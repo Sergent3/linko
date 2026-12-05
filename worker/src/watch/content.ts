@@ -5,6 +5,12 @@
  */
 import * as cheerio from 'cheerio';
 import type { AnyNode } from 'domhandler';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import { Readability } from '@mozilla/readability';
+
+// Console muta: jsdom non deve riversare errori di CSS/JS della pagina nei log del worker
+// (già causa di un disco pieno in passato). Non chiamando sendTo() i messaggi vengono scartati.
+const silentConsole = new VirtualConsole();
 
 export interface ItemContent {
   url: string;
@@ -50,6 +56,57 @@ function isoDate(s: string | undefined): string | undefined {
   return s && !Number.isNaN(Date.parse(s)) ? new Date(s).toISOString() : undefined;
 }
 
+const DECORATION = /\b(smilie|emoji|favicon|reaction)\b/i;
+const DECORATION_PATH = /\/(?:smilies?|emoji|reactions?)\//i;
+
+/** Indirizzo http(s) assoluto, senza credenziali. I data: e i percorsi relativi si risolvono sulla pagina. */
+function absoluteHttp(href: string | undefined, base: string): string | null {
+  if (!href) return null;
+  const raw = href.trim();
+  if (!raw || /^(?:data|blob|javascript):/i.test(raw)) return null;
+  try {
+    const u = new URL(raw, base);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password || u.href.length > 2000) return null;
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prima immagine utile dentro un blocco: allegato o immagine incorporata.
+ * Gli indirizzi relativi e quelli in data-src si risolvono sulla pagina.
+ * Emoticon, icone, segnaposto da pochi pixel e immagini dentro una citazione no.
+ */
+export function firstUsefulImage($: cheerio.CheerioAPI, root: cheerio.Cheerio<AnyNode>, pageUrl: string): string | undefined {
+  let found: string | undefined;
+  root.find('img').each((_, el) => {
+    if (found) return;
+    const $img = $(el);
+    const cls = $img.attr('class') ?? '';
+    if (DECORATION.test(cls) || $img.attr('data-smilie') != null || $img.closest('blockquote').length) return;
+    const w = Number($img.attr('width'));
+    const h = Number($img.attr('height'));
+    if (w > 0 && h > 0 && w <= 32 && h <= 32) return;
+    const srcset = ($img.attr('data-srcset') ?? $img.attr('srcset'))?.split(',')[0]?.trim().split(/\s+/)[0];
+    const candidates = [
+      $img.attr('data-src'),
+      $img.attr('data-lazy-src'),
+      $img.attr('data-original'),
+      $img.attr('src'),
+      srcset,
+      $img.attr('data-url'),
+    ];
+    for (const candidate of candidates) {
+      const abs = absoluteHttp(candidate, pageUrl);
+      if (!abs || DECORATION_PATH.test(abs)) continue;
+      found = abs;
+      return;
+    }
+  });
+  return found;
+}
+
 /** Immagini caricate in differita, iframe trasformati in link: l'HTML resta leggibile senza script. */
 function normalizeMedia($: cheerio.CheerioAPI, root: cheerio.Cheerio<AnyNode>): void {
   root.find('img').each((_, el) => {
@@ -88,24 +145,10 @@ function postContent($: cheerio.CheerioAPI, id: string, pageUrl: string): ItemCo
     title: thread,
     author: clean($post.attr('data-author') ?? $post.find('.message-name').first().text()) || undefined,
     publishedAt: isoDate($post.find('time[datetime]').first().attr('datetime')),
-    image: firstBodyImage($, $body) ?? ogImage,
+    // L'allegato del post prima del logo (og:image del forum).
+    image: firstUsefulImage($, $body, pageUrl) ?? absoluteHttp(ogImage, pageUrl) ?? undefined,
     html: ($body.html() ?? '').slice(0, MAX_HTML),
   };
-}
-
-/** Prima immagine utile nel corpo di un post: un allegato o un'immagine incorporata, non un'emoticon. */
-function firstBodyImage($: cheerio.CheerioAPI, $body: cheerio.Cheerio<AnyNode>): string | undefined {
-  let found: string | undefined;
-  $body.find('img').each((_, el) => {
-    if (found) return;
-    const $img = $(el);
-    const cls = $img.attr('class') ?? '';
-    // Emoticon/smilie e icone di XenForo: non sono copertine
-    if (/\b(smilie|emoji|favicon|reaction)\b/i.test(cls) || $img.attr('data-smilie') != null) return;
-    const src = $img.attr('src');
-    if (src && /^https?:\/\//i.test(src)) found = src;
-  });
-  return found;
 }
 
 function articleContent($: cheerio.CheerioAPI, pageUrl: string): ItemContent {
@@ -163,6 +206,56 @@ function articleContent($: cheerio.CheerioAPI, pageUrl: string): ItemContent {
   };
 }
 
+/**
+ * Corpo dell'articolo con Readability (il motore "reader mode" di Firefox): più fedele
+ * dell'euristica cheerio su molte testate. Restituisce null quando non trova un articolo
+ * o il testo è troppo scarno, così si ricade sull'euristica. jsdom non esegue script.
+ * Copertina, autore e data: si preferiscono i meta della pagina, come nell'euristica.
+ */
+function readabilityContent(html: string, pageUrl: string, $: cheerio.CheerioAPI): ItemContent | null {
+  if (process.env.READABILITY_DISABLED === '1') return null; // revert all'euristica cheerio senza redeploy
+  // Pagine forum (XenForo) anche senza post-id nell'URL: Readability può agganciare il banner
+  // "ospite/accedi" invece dei post. Meglio l'euristica cheerio, tarata sui corpi dei messaggi.
+  if ($('article[data-content^="post-"], .message-body .bbWrapper, [id^="js-post-"]').length) return null;
+  // Contenuto non-HTML (es. un .torrent o un altro file scaricato): jsdom lo parserebbe
+  // come testo e Readability sfornerebbe spazzatura. Senza struttura d'articolo, lascia stare.
+  if ($('p, article, section, main, h1, h2, h3, li, blockquote').length === 0) return null;
+  let doc: Document;
+  try {
+    doc = new JSDOM(html, { url: pageUrl, virtualConsole: silentConsole }).window.document;
+  } catch {
+    return null;
+  }
+  // Pre-pulizia: via menu, condivisioni, correlati, pubblicità e script prima che
+  // Readability pesi i blocchi. Migliora l'estrazione reale ed evita che widget brevi restino.
+  try { doc.querySelectorAll(NOISE).forEach((el) => el.remove()); } catch { /* selettore non valido qui: ignora */ }
+  let article: ReturnType<Readability['parse']>;
+  try {
+    // parse() muta il documento: va bene, il documento è usa-e-getta
+    article = new Readability(doc).parse();
+  } catch {
+    return null;
+  }
+  if (!article?.content) return null;
+  if (clean(article.textContent ?? '').length < 200) return null; // troppo poco: lascia all'euristica
+
+  const $c = cheerio.load(article.content);
+  const $body = $c('body');
+  $c('script, style, noscript, template').remove();
+  $body.find('h1').first().remove(); // il titolo è già mostrato sopra il contenuto
+  normalizeMedia($c, $body);
+
+  const meta = (name: string) => $(`meta[property="${name}"], meta[name="${name}"]`).first().attr('content');
+  return {
+    url: pageUrl,
+    title: clean(article.title ?? '') || clean(meta('og:title')) || clean($('title').text()),
+    author: clean(article.byline ?? '') || clean(meta('author') ?? meta('article:author')) || undefined,
+    publishedAt: isoDate(article.publishedTime ?? meta('article:published_time') ?? $('time[datetime]').first().attr('datetime')),
+    image: firstUsefulImage($c, $body, pageUrl) ?? meta('og:image') ?? meta('og:image:url') ?? meta('twitter:image') ?? meta('twitter:image:src'),
+    html: ($body.html() ?? '').slice(0, MAX_HTML),
+  };
+}
+
 export function extractContent(html: string, pageUrl: string, requestedUrl: string): ItemContent {
   const $ = cheerio.load(html);
   const m = requestedUrl.match(POST_ID) ?? pageUrl.match(POST_ID);
@@ -171,5 +264,6 @@ export function extractContent(html: string, pageUrl: string, requestedUrl: stri
     const post = postContent($, id, pageUrl);
     if (post) return post;
   }
-  return articleContent($, pageUrl);
+  // Articolo: prima Readability, poi l'euristica cheerio come rete di sicurezza
+  return readabilityContent(html, pageUrl, $) ?? articleContent($, pageUrl);
 }

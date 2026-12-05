@@ -836,6 +836,16 @@ h1, h2, h3 { text-wrap: balance; }
   .item-preview-content pre { overflow-x: auto; padding: 10px; border-radius: 8px; background: var(--surface-2); font-size: 13px; }
   .item-preview-content table { display: block; overflow-x: auto; border-collapse: collapse; }
   .item-preview-content td, .item-preview-content th { border: 1px solid var(--border); padding: 4px 8px; }
+  /* Barra di avanzamento della lettura, sotto la barra degli strumenti */
+  .item-preview-progress { height: 2px; flex: none; background: var(--border); }
+  .item-preview-progress > div { height: 100%; background: var(--accent-text); transform-origin: left; transition: transform 0.1s linear; }
+  /* Frase letta ad alta voce (Web Speech API): evidenziata via CSS Custom Highlight API */
+  ::highlight(tts-sentence) { background: var(--accent-soft); color: var(--text-strong); }
+  /* Controllo dimensione del testo: due "A" di taglie diverse */
+  .reader-font { display: inline-flex; align-items: center; gap: 2px; }
+  .reader-font-a { font-weight: 700; line-height: 1; color: var(--text-muted); }
+  .reader-font-sm { font-size: 11px; }
+  .reader-font-lg { font-size: 15px; }
   .is-previewed { background: var(--accent-soft) !important; }
   .read-source-btn { color: var(--accent-text); }
   .read-source-btn:hover { background: var(--accent-soft); color: var(--text-strong); }
@@ -1305,6 +1315,7 @@ h1, h2, h3 { text-wrap: balance; }
   .mag-sticky { border-bottom: 1px solid var(--border); }
   /* Indice degli argomenti: una riga sola che scorre in orizzontale, con frecce ai bordi */
   .mag-index-wrap { position: relative; max-width: 1600px; margin: -4px auto 0; padding: 0 16px 8px; }
+  .mag-index-wrap.is-follow { margin-top: 2px; }
   .mag-index {
     display: flex; gap: 6px; overflow-x: auto; overscroll-behavior-x: contain;
     scrollbar-width: none; -webkit-overflow-scrolling: touch;
@@ -1314,8 +1325,7 @@ h1, h2, h3 { text-wrap: balance; }
   .mag-index .pill:hover { background: var(--surface-hover); }
   .mag-index .pill[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: #fff; }
   .mag-index .pill.is-quiet { opacity: 0.45; background: transparent; border-style: dashed; }
-  /* Indice dei siti con aggiornamenti nella categoria scelta: allineato come gli argomenti, poco sotto */
-  .mag-site-index { max-width: 1600px; margin: 2px auto 0; padding: 0 16px 6px; }
+  /* Siti della categoria: stessa riga scorrevole, pillole un po' più basse */
   .mag-site-index .pill { height: 28px; font-size: 12px; }
   .mag-site-index .favicon { width: 15px; height: 15px; }
   .mag-pill-count {
@@ -1328,7 +1338,9 @@ h1, h2, h3 { text-wrap: balance; }
     position: absolute; top: 0; bottom: 8px; z-index: 1; width: 48px;
     display: flex; align-items: center; padding: 0 2px;
     border: none; color: var(--text-strong); cursor: pointer;
+    pointer-events: none;
   }
+  .mag-index-arrow svg { pointer-events: auto; cursor: pointer; }
   .mag-index-arrow.is-start { left: 16px; justify-content: flex-start; background: linear-gradient(to right, var(--bg) 50%, transparent); }
   .mag-index-arrow.is-end { right: 16px; justify-content: flex-end; background: linear-gradient(to left, var(--bg) 50%, transparent); }
   .mag-index-arrow:hover { color: var(--accent-text); }
@@ -1439,7 +1451,7 @@ h1, h2, h3 { text-wrap: balance; }
   .mag-title { font-size: 15px; font-weight: 600; line-height: 1.35; color: var(--text-strong); overflow-wrap: anywhere; }
   .mag-title a { color: inherit; text-decoration: none; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
   .mag-title a:hover { text-decoration: underline; }
-  .mag-title-it { font-size: 13px; line-height: 1.4; color: var(--text-muted); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+  .mag-title-it { font-size: 13px; line-height: 1.4; color: var(--text-muted); overflow-wrap: anywhere; }
 
   .mag-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin-top: auto; padding-top: 4px; }
   .mag-actions { margin-left: auto; }
