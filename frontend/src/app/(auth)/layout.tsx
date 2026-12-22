@@ -9,7 +9,7 @@ export default function AuthLayout({ children }: { children: React.ReactNode }) 
           <span className="w-7 h-7 rounded-lg bg-accent flex items-center justify-center">
             <Zap size={15} color="#fff" aria-hidden="true" />
           </span>
-          <span className="font-bold text-[15px] text-fg-strong" translate="no">Linko</span>
+          <span className="font-bold text-[length:calc(15px*var(--fs,1))] text-fg-strong" translate="no">Linko</span>
         </Link>
       </header>
 

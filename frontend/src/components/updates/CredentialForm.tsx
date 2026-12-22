@@ -156,7 +156,7 @@ export default function CredentialForm({ site = '', testUrl, existing, onSaved, 
           </div>
         )}
         {outcome && outcome.ok && (
-          <p className="text-[13px] mb-4 flex gap-2" style={{ color: 'var(--success)' }}>
+          <p className="text-[length:calc(13px*var(--fs,1))] mb-4 flex gap-2" style={{ color: 'var(--success)' }}>
             <CheckCircle2 size={15} className="shrink-0 mt-0.5" aria-hidden="true" /> {outcome.text}
           </p>
         )}

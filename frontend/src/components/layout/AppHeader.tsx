@@ -9,6 +9,7 @@ import { useUI } from '@/components/ui/UIProvider';
 import { bookmarks as bookmarksApi, watchApi } from '@/lib/api';
 import { useViewerAvailable, viewerPath } from '@/lib/viewer';
 import { applyTheme, getThemeChoice, watchSystemTheme, type ThemeChoice } from '@/lib/theme';
+import { FONT_SCALES, applyFontScale, fontScaleLabel, getFontScale, type FontScale } from '@/lib/font-scale';
 import NotificationBell from './NotificationBell';
 import HiddenSectionsModal from './HiddenSectionsModal';
 
@@ -44,6 +45,9 @@ export default function AppHeader() {
 
   // Tema: scelta salvata + con 'system' segue il dispositivo mentre l'app è aperta
   useEffect(() => setTheme(getThemeChoice()), []);
+  // Dimensione del testo: scelta salvata (lo script in <head> l'ha già applicata prima del paint)
+  const [fontScale, setFontScale] = useState<FontScale>(1);
+  useEffect(() => setFontScale(getFontScale()), []);
   useEffect(() => (theme === 'system' ? watchSystemTheme(() => applyTheme('system')) : undefined), [theme]);
 
   // Contatore non letti: all'avvio, ogni minuto e quando una pagina lo comunica
@@ -93,7 +97,7 @@ export default function AppHeader() {
       <Link href="/bookmarks" className="flex items-center gap-2 shrink-0" aria-label="Linko, vai ai segnalibri">
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src="/icons/icon-192.png" alt="" width={28} height={28} className="w-7 h-7 rounded-lg" />
-        <span className="hidden sm:inline font-bold text-[15px] text-fg-strong" translate="no">Linko</span>
+        <span className="hidden sm:inline font-bold text-[length:calc(15px*var(--fs,1))] text-fg-strong" translate="no">Linko</span>
       </Link>
 
       <nav aria-label="Sezioni" className="tabs ml-1 sm:ml-3">
@@ -121,7 +125,7 @@ export default function AppHeader() {
       >
         <Search size={14} aria-hidden="true" />
         <span className="flex-1 text-left">Ricerca rapida…</span>
-        <kbd className="text-[11px] text-fg-faint border border-line rounded px-1.5">Ctrl&nbsp;K</kbd>
+        <kbd className="text-[length:calc(11px*var(--fs,1))] text-fg-faint border border-line rounded px-1.5">Ctrl&nbsp;K</kbd>
       </button>
 
       <NotificationBell />
@@ -184,7 +188,7 @@ export default function AppHeader() {
               <Lock size={15} aria-hidden="true" /> Sezioni nascoste
             </button>
             <div className="menu-sep" />
-            <div className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-semibold uppercase tracking-wide text-fg-faint">Tema</div>
+            <div className="px-2.5 pt-1.5 pb-0.5 text-[length:calc(11px*var(--fs,1))] font-semibold uppercase tracking-wide text-fg-faint">Tema</div>
             {THEMES.map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
@@ -198,6 +202,24 @@ export default function AppHeader() {
                 {theme === id && <Check size={14} aria-hidden="true" className="ml-auto" style={{ color: 'var(--accent-text)' }} />}
               </button>
             ))}
+            <div className="menu-sep" />
+            <div className="px-2.5 pt-1.5 pb-0.5 text-[length:calc(11px*var(--fs,1))] font-semibold uppercase tracking-wide text-fg-faint">Dimensione testo</div>
+            <div className="flex gap-1 px-2 pb-1.5" role="radiogroup" aria-label="Dimensione del testo">
+              {FONT_SCALES.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  role="radio"
+                  aria-checked={fontScale === s}
+                  className="pill flex-1 justify-center"
+                  style={fontScale === s ? { background: 'var(--accent)', borderColor: 'var(--accent)', color: '#fff' } : undefined}
+                  onClick={() => { setFontScale(s); applyFontScale(s); }}
+                  title={`Testo al ${fontScaleLabel(s)}`}
+                >
+                  {fontScaleLabel(s)}
+                </button>
+              ))}
+            </div>
             <div className="menu-sep" />
             <button type="button" className="menu-item menu-item-danger" role="menuitem" onClick={logout}>
               <LogOut size={15} aria-hidden="true" /> Esci

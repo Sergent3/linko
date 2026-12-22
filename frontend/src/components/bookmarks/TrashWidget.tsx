@@ -47,7 +47,7 @@ export default function TrashWidget({ bookmarks, onRestore, onHardDelete, onEmpt
           {bookmarks.map((bm) => (
             <li key={bm.id} className="bookmark-item" style={{ color: 'var(--text-muted)' }}>
               <span className="bookmark-title" title={bm.url}>{bm.title || bm.url}</span>
-              {bm.folder && <span style={{ fontSize: 11, color: 'var(--text-faint)', flexShrink: 0 }}>{bm.folder.name}</span>}
+              {bm.folder && <span style={{ fontSize: 'calc(11px * var(--fs, 1))', color: 'var(--text-faint)', flexShrink: 0 }}>{bm.folder.name}</span>}
               <span className="row-actions">
                 <button
                   type="button"

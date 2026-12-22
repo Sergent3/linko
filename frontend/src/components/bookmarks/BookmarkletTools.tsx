@@ -81,7 +81,7 @@ export default function BookmarkletTools() {
       {/* Body */}
       <div style={{ padding: '12px 14px' }}>
         {/* Descrizione */}
-        <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 12, lineHeight: 1.55 }}>
+        <p style={{ fontSize: 'calc(12px * var(--fs, 1))', color: 'var(--text-muted)', marginBottom: 12, lineHeight: 1.55 }}>
           Un bookmarklet è un piccolo programma salvato come segnalibro nel browser.
           Cliccandolo su qualsiasi pagina la salva direttamente in Linko — nessuna
           finestra aperta, compare solo un toast di conferma per 3 secondi.
@@ -99,7 +99,7 @@ export default function BookmarkletTools() {
         >
           <p
             style={{
-              fontSize: 11,
+              fontSize: 'calc(11px * var(--fs, 1))',
               fontWeight: 700,
               textTransform: 'uppercase',
               letterSpacing: '0.5px',
@@ -126,7 +126,7 @@ export default function BookmarkletTools() {
                 background: 'var(--accent)',
                 color: '#fff',
                 borderRadius: 4,
-                fontSize: 12,
+                fontSize: 'calc(12px * var(--fs, 1))',
                 fontWeight: 700,
                 textDecoration: 'none',
                 cursor: 'grab',
@@ -147,7 +147,7 @@ export default function BookmarkletTools() {
               ⭐ Salva in Linko
             </a>
 
-            <span style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.45 }}>
+            <span style={{ fontSize: 'calc(11px * var(--fs, 1))', color: 'var(--text-faint)', lineHeight: 1.45 }}>
               ← trascina qui sopra nella barra dei segnalibri
             </span>
           </div>
@@ -167,7 +167,7 @@ export default function BookmarkletTools() {
             <Smartphone size={11} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
             <p
               style={{
-                fontSize: 11,
+                fontSize: 'calc(11px * var(--fs, 1))',
                 fontWeight: 700,
                 textTransform: 'uppercase',
                 letterSpacing: '0.5px',
@@ -178,7 +178,7 @@ export default function BookmarkletTools() {
               Mobile — procedura manuale
             </p>
           </div>
-          <ol style={{ fontSize: 11, color: 'var(--text-faint)', margin: 0, paddingLeft: 16, lineHeight: 1.6 }}>
+          <ol style={{ fontSize: 'calc(11px * var(--fs, 1))', color: 'var(--text-faint)', margin: 0, paddingLeft: 16, lineHeight: 1.6 }}>
             <li>Aggiungi questa pagina ai preferiti del browser mobile.</li>
             <li>Vai nella gestione preferiti e modifica il segnalibro appena creato.</li>
             <li>
@@ -204,7 +204,7 @@ export default function BookmarkletTools() {
           }}
         >
           <Info size={11} style={{ color: 'var(--text-faint)', marginTop: 1, flexShrink: 0 }} />
-          <p style={{ fontSize: 11, color: 'var(--text-faint)', margin: 0, lineHeight: 1.45 }}>
+          <p style={{ fontSize: 'calc(11px * var(--fs, 1))', color: 'var(--text-faint)', margin: 0, lineHeight: 1.45 }}>
             Il bookmarklet non invia dati a terzi. Apre un popup Linko passando
             solo URL e titolo della pagina corrente come parametri nell&apos;indirizzo.
           </p>
@@ -241,7 +241,7 @@ function CopyCodeField({ code }: { code: string }) {
           border: '1px solid var(--border-strong)',
           borderRadius: 6,
           color: 'var(--text-faint)',
-          fontSize: 10,
+          fontSize: 'calc(10px * var(--fs, 1))',
           padding: '5px 8px',
           fontFamily: 'monospace',
           overflow: 'hidden',
@@ -259,7 +259,7 @@ function CopyCodeField({ code }: { code: string }) {
           border: '1px solid var(--border-strong)',
           borderRadius: 6,
           color: copied ? '#6f6' : '#aaa',
-          fontSize: 11,
+          fontSize: 'calc(11px * var(--fs, 1))',
           padding: '5px 10px',
           cursor: 'pointer',
           flexShrink: 0,

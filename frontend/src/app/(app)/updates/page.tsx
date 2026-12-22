@@ -1942,7 +1942,7 @@ export default function UpdatesPage() {
 
   /* ── Righe della timeline ────────────────────────────────────────────────── */
   const rowPad = layout.compact ? '6px 6px 6px 14px' : '10px 6px 10px 14px';
-  const titleClass = `${layout.wrapTitles ? 'block break-words' : 'block truncate'} ${layout.compact ? 'text-[13px]' : 'text-[14px]'} hover:underline`;
+  const titleClass = `${layout.wrapTitles ? 'block break-words' : 'block truncate'} ${layout.compact ? 'text-[length:calc(13px*var(--fs,1))]' : 'text-[length:calc(14px*var(--fs,1))]'} hover:underline`;
 
   /**
    * Tutti gli articoli della fonte. Prima di uscire l'indirizzo di questa pagina prende la riga
@@ -2851,7 +2851,7 @@ export default function UpdatesPage() {
                   id="source-interval"
                   name="interval"
                   className="input mr-1"
-                  style={{ width: 'auto', height: 30, fontSize: 12, padding: '0 8px' }}
+                  style={{ width: 'auto', height: 30, fontSize: 'calc(12px * var(--fs, 1))', padding: '0 8px' }}
                   value={current.intervalMinutes}
                   onChange={(e) => changeInterval(current, Number(e.target.value))}
                   title="Frequenza dei controlli"

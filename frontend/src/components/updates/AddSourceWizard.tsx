@@ -109,7 +109,7 @@ function Choice({
     >
       <input type="radio" name="area" checked={checked} onChange={onChange} className="mt-1 accent-[var(--accent)]" />
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg-strong mb-1.5">
+        <div className="flex items-center gap-1.5 text-[length:calc(13px*var(--fs,1))] font-semibold text-fg-strong mb-1.5">
           {icon}
           <span className="truncate">{title}</span>
           <span className="font-normal text-fg-muted shrink-0">· {meta}</span>
@@ -543,7 +543,7 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
                 >
                   <Favicon url={b.url} />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13px] font-medium text-fg-strong">{b.title || hostname(b.url)}</span>
+                    <span className="block truncate text-[length:calc(13px*var(--fs,1))] font-medium text-fg-strong">{b.title || hostname(b.url)}</span>
                     <span className="flex items-center gap-1.5 text-xs text-fg-faint min-w-0">
                       <span className="truncate">{hostname(b.url)}</span>
                       {b.folder && (
@@ -656,7 +656,7 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
             </>
           )}
           {visibleAreas.length === 0 && feeds.length === 0 && !thread && (
-            <p className="text-[13px] mb-3" style={{ color: 'var(--warning)' }}>
+            <p className="text-[length:calc(13px*var(--fs,1))] mb-3" style={{ color: 'var(--warning)' }}>
               Nessuna lista trovata automaticamente. Indica l&apos;area con un selettore CSS qui sotto.
             </p>
           )}
@@ -712,7 +712,7 @@ export default function AddSourceWizard({ onClose, onCreated, sources = [], init
         <div className="mb-5 p-3 rounded-[10px] flex items-center gap-3 flex-wrap" style={{ background: 'var(--bg)', border: '1px solid var(--border)' }}>
           <div className="min-w-0 flex-1">
             <div className="text-xs text-fg-faint">Cosa monitora</div>
-            <div className="text-[13px] text-fg-strong truncate">
+            <div className="text-[length:calc(13px*var(--fs,1))] text-fg-strong truncate">
               {retarget
                 ? followThread ? 'Nuove risposte della discussione' : feedUrl ? `Feed ${feedUrl}` : `Area della pagina (${selector})`
                 : targetLabel(editing)}

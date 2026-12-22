@@ -3,6 +3,7 @@ import { Inter, Fraunces } from 'next/font/google';
 import { AuthProvider } from '@/contexts/AuthContext';
 import { UIProvider } from '@/components/ui/UIProvider';
 import { THEME_INIT } from '@/lib/theme';
+import { FONT_INIT } from '@/lib/font-scale';
 import './globals.css';
 
 const inter = Inter({ subsets: ['latin'], variable: '--font-inter', display: 'swap' });
@@ -30,6 +31,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <head>
         {/* Tema prima del primo paint: evita il lampo scuro in tema chiaro */}
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT }} />
+        {/* Dimensione del testo prima del primo paint: evita il salto di layout */}
+        <script dangerouslySetInnerHTML={{ __html: FONT_INIT }} />
       </head>
       <body suppressHydrationWarning>
         <AuthProvider>

@@ -691,7 +691,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             {html.trim() ? (
               // HTML ripulito dal backend (sanitize-html): solo testo, link, immagini e video.
               // La traduzione cambia solo i nodi di testo (translateHtml)
-              <div className="item-preview-content" ref={contentRef} lang={translated ? 'it' : undefined} style={{ fontSize: `${(15 * fontScale).toFixed(1)}px` }} dangerouslySetInnerHTML={{ __html: html }} />
+              <div className="item-preview-content" ref={contentRef} lang={translated ? 'it' : undefined} style={{ fontSize: `calc(${(15 * fontScale).toFixed(1)}px * var(--fs, 1))` }} dangerouslySetInnerHTML={{ __html: html }} />
             ) : (
               <div className="mt-4">
                 <p className="text-sm text-fg-muted">Questa pagina non ha un testo leggibile in anteprima (spesso serve un login o il sito blocca il server).</p>

@@ -241,7 +241,7 @@ export default function NotificationsModal({ sources, onClose, onSourceUpdated }
                   <select
                     id={`delivery-${s.id}`}
                     className="input"
-                    style={{ width: 'auto', height: 30, fontSize: 12, padding: '0 8px' }}
+                    style={{ width: 'auto', height: 30, fontSize: 'calc(12px * var(--fs, 1))', padding: '0 8px' }}
                     value={s.delivery}
                     onChange={(e) => setDelivery(s, e.target.value as WatchDelivery)}
                   >

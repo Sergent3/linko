@@ -216,7 +216,7 @@ export default function BookmarkListItem({
         <input
           ref={inputRef}
           className="input"
-          style={{ height: 26, fontSize: 13, padding: '0 8px' }}
+          style={{ height: 26, fontSize: 'calc(13px * var(--fs, 1))', padding: '0 8px' }}
           aria-label="Nuovo titolo del segnalibro"
           name="title"
           autoComplete="off"
@@ -262,7 +262,7 @@ export default function BookmarkListItem({
           key={tag.id}
           type="button"
           className="chip hover:opacity-80"
-          style={{ fontSize: 10, padding: '0 5px', cursor: onSelectTag ? 'pointer' : 'default', border: 'none' }}
+          style={{ fontSize: 'calc(10px * var(--fs, 1))', padding: '0 5px', cursor: onSelectTag ? 'pointer' : 'default', border: 'none' }}
           title={`Filtra per #${tag.name}`}
           onClick={(e) => {
             e.stopPropagation();
@@ -273,7 +273,7 @@ export default function BookmarkListItem({
         </button>
       ))}
       {tagList.length > max && (
-        <span className="text-[10px] text-fg-faint">+{tagList.length - max}</span>
+        <span className="text-[length:calc(10px*var(--fs,1))] text-fg-faint">+{tagList.length - max}</span>
       )}
     </>
   );
@@ -284,7 +284,7 @@ export default function BookmarkListItem({
         <button
           type="button"
           className="chip hover:opacity-80 inline-flex items-center gap-0.5 min-w-0"
-          style={{ fontSize: 10, padding: '0 5px', border: 'none', cursor: onSelectFamily ? 'pointer' : 'default', maxWidth: 140 }}
+          style={{ fontSize: 'calc(10px * var(--fs, 1))', padding: '0 5px', border: 'none', cursor: onSelectFamily ? 'pointer' : 'default', maxWidth: 140 }}
           title={`Salvato da “${family.parent.title}”: mostra il segnalibro padre e quelli salvati da lì`}
           aria-label={`Salvato da ${family.parent.title}`}
           onClick={(e) => { e.stopPropagation(); onSelectFamily?.(family.parent!.id); }}
@@ -297,7 +297,7 @@ export default function BookmarkListItem({
         <button
           type="button"
           className="chip hover:opacity-80 inline-flex items-center gap-0.5 shrink-0"
-          style={{ fontSize: 10, padding: '0 5px', border: 'none', cursor: onSelectFamily ? 'pointer' : 'default' }}
+          style={{ fontSize: 'calc(10px * var(--fs, 1))', padding: '0 5px', border: 'none', cursor: onSelectFamily ? 'pointer' : 'default' }}
           title={`${family.childCount} ${family.childCount === 1 ? 'segnalibro salvato' : 'segnalibri salvati'} dagli aggiornamenti di questo: mostrali`}
           aria-label={`${family.childCount} segnalibri salvati da qui`}
           onClick={(e) => { e.stopPropagation(); onSelectFamily?.(bookmark.id); }}

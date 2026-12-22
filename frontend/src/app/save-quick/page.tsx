@@ -113,8 +113,8 @@ export default function SaveQuickPage() {
           alignItems: 'center',
           gap: 8,
         }}>
-          <span style={{ fontSize: 16 }}>⭐</span>
-          <span style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.5px', color: 'var(--text-muted)' }}>
+          <span style={{ fontSize: 'calc(16px * var(--fs, 1))' }}>⭐</span>
+          <span style={{ fontSize: 'calc(11px * var(--fs, 1))', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.5px', color: 'var(--text-muted)' }}>
             Salva in Linko
           </span>
         </div>
@@ -132,10 +132,10 @@ export default function SaveQuickPage() {
                 padding: '10px 12px',
                 marginBottom: 14,
               }}>
-                <div style={{ fontSize: 12, color: '#6ee7b7', fontWeight: 600, marginBottom: 4 }}>
+                <div style={{ fontSize: 'calc(12px * var(--fs, 1))', color: '#6ee7b7', fontWeight: 600, marginBottom: 4 }}>
                   Prima volta su Linko?
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                <div style={{ fontSize: 'calc(11px * var(--fs, 1))', color: 'var(--text-muted)', lineHeight: 1.5 }}>
                   Non hai ancora nessun bookmark salvato. Vuoi importare tutti i preferiti
                   dal tuo browser in un colpo solo?
                 </div>
@@ -150,7 +150,7 @@ export default function SaveQuickPage() {
                   borderRadius: 4,
                   color: '#fff',
                   padding: '8px 0',
-                  fontSize: 12,
+                  fontSize: 'calc(12px * var(--fs, 1))',
                   fontWeight: 600,
                   cursor: 'pointer',
                   marginBottom: 8,
@@ -168,7 +168,7 @@ export default function SaveQuickPage() {
                   borderRadius: 4,
                   color: 'var(--text-muted)',
                   padding: '6px 0',
-                  fontSize: 11,
+                  fontSize: 'calc(11px * var(--fs, 1))',
                   cursor: 'pointer',
                 }}
               >
@@ -182,26 +182,26 @@ export default function SaveQuickPage() {
             <>
               {/* URL */}
               <div style={{ marginBottom: 12 }}>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 4 }}>
+                <div style={{ fontSize: 'calc(10px * var(--fs, 1))', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 4 }}>
                   Pagina
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                <div style={{ fontSize: 'calc(12px * var(--fs, 1))', color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   {title || domain}
                 </div>
-                <div style={{ fontSize: 10, color: 'var(--text-faint)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
+                <div style={{ fontSize: 'calc(10px * var(--fs, 1))', color: 'var(--text-faint)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
                   {domain}
                 </div>
               </div>
 
               {/* Stato errore */}
               {status === 'error' && (
-                <div style={{ color: '#fca5a5', fontSize: 12, marginBottom: 10 }}>{message}</div>
+                <div style={{ color: '#fca5a5', fontSize: 'calc(12px * var(--fs, 1))', marginBottom: 10 }}>{message}</div>
               )}
 
               {/* Selettore cartella */}
               {(status === 'ready' || status === 'saving') && folders.length > 0 && (
                 <div style={{ marginBottom: 14 }}>
-                  <div style={{ fontSize: 10, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 4 }}>
+                  <div style={{ fontSize: 'calc(10px * var(--fs, 1))', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '.5px', marginBottom: 4 }}>
                     Categoria
                   </div>
                   <select
@@ -215,7 +215,7 @@ export default function SaveQuickPage() {
                       borderRadius: 4,
                       color: 'var(--text)',
                       padding: '6px 8px',
-                      fontSize: 12,
+                      fontSize: 'calc(12px * var(--fs, 1))',
                       cursor: 'pointer',
                     }}
                   >
@@ -240,7 +240,7 @@ export default function SaveQuickPage() {
                       borderRadius: 4,
                       color: 'var(--text-muted)',
                       padding: '7px 0',
-                      fontSize: 12,
+                      fontSize: 'calc(12px * var(--fs, 1))',
                       cursor: 'pointer',
                     }}
                   >
@@ -256,7 +256,7 @@ export default function SaveQuickPage() {
                       borderRadius: 4,
                       color: '#fff',
                       padding: '7px 0',
-                      fontSize: 12,
+                      fontSize: 'calc(12px * var(--fs, 1))',
                       fontWeight: 600,
                       cursor: status === 'saving' ? 'not-allowed' : 'pointer',
                     }}
@@ -267,13 +267,13 @@ export default function SaveQuickPage() {
               )}
 
               {status === 'loading' && (
-                <div style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 12, padding: '8px 0' }}>
+                <div style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 'calc(12px * var(--fs, 1))', padding: '8px 0' }}>
                   Caricamento…
                 </div>
               )}
 
               {status === 'done' && (
-                <div style={{ textAlign: 'center', color: '#6ee7b7', fontSize: 13, padding: '8px 0' }}>
+                <div style={{ textAlign: 'center', color: '#6ee7b7', fontSize: 'calc(13px * var(--fs, 1))', padding: '8px 0' }}>
                   ✓ Fatto
                 </div>
               )}

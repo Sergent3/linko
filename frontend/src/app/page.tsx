@@ -96,7 +96,7 @@ export default function HomePage() {
               <div className="w-10 h-10 rounded-xl bg-zinc-800 border border-white/[0.07] flex items-center justify-center">
                 <Upload className="w-5 h-5 text-violet-400" />
               </div>
-              <span className="text-[10px] text-zinc-600 border border-zinc-800 rounded px-1.5 py-0.5 font-medium uppercase tracking-wide">Import</span>
+              <span className="text-[length:calc(10px*var(--fs,1))] text-zinc-600 border border-zinc-800 rounded px-1.5 py-0.5 font-medium uppercase tracking-wide">Import</span>
             </div>
             <h3 className="font-display font-bold text-xl text-zinc-100 mb-2">
               Da qualsiasi browser
@@ -109,7 +109,7 @@ export default function HomePage() {
               <div className="w-8 h-10 border-2 border-zinc-600 rounded-md flex items-end justify-center pb-1">
                 <div className="w-5 h-0.5 bg-zinc-600 rounded" />
               </div>
-              <span className="text-[9px] text-zinc-500">bookmarks.html</span>
+              <span className="text-[length:calc(9px*var(--fs,1))] text-zinc-500">bookmarks.html</span>
             </div>
           </div>
 
