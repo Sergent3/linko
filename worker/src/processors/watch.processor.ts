@@ -25,7 +25,7 @@ import { fetchCover, fetchPage, httpErrorMessage, type FetchedPage, type SiteAut
 import { assessAuth, AuthExpiredError, expiredAuthFor, expiredMessage, loadAuths, type AuthOutcome } from '../watch/credentials';
 import { extractItems, stableKeyUrl, suggestAreas, type ExtractedItem, type SuggestedArea } from '../watch/extract';
 import { applyFilter, parseFilter } from '../watch/filter';
-import { feedCandidates, looksLikeFeed, parseFeed } from '../watch/feed';
+import { feedCandidates, feedEntryContent, looksLikeFeed, parseFeed } from '../watch/feed';
 import type { Paper } from '../watch/paper';
 import { detectForum } from '../watch/platform';
 import { latestUrl, parseThread, previousPageUrl, threadBase } from '../watch/thread';
@@ -676,8 +676,46 @@ async function verify(userId: string, credentialId: string, url: string): Promis
 
 // ── cleanup ───────────────────────────────────────────────────────────────────
 
+// Feed già scaricati per il reader: sfogliare più articoli della stessa fonte non lo riscarica ogni volta
+const FEED_BODY_TTL_MS = 120_000;
+const FEED_BODY_TIMEOUT_MS = 20_000;
+const feedBodies = new Map<string, { at: number; xml: string; url: string }>();
+
+/**
+ * Testo dell'articolo preso dal feed della sua fonte, senza toccare la pagina. Serve per i siti
+ * che bloccano il server sulle pagine ma lasciano leggere il feed (spesso con l'articolo intero).
+ * null = niente da usare (non è una voce di un feed, il feed porta solo un estratto, errore di rete):
+ * il chiamante ripiega sulla pagina.
+ */
+async function contentFromFeed(url: string, userId: string): Promise<ItemContent | null> {
+  const item = await prisma.watchItem.findFirst({
+    where: { url, userId, source: { mode: 'FEED', fetcher: 'SERVER', feedUrl: { not: null } } },
+    select: { source: { select: { feedUrl: true } } },
+  });
+  const feedUrl = item?.source.feedUrl;
+  if (!feedUrl) return null;
+
+  let cached = feedBodies.get(feedUrl);
+  if (!cached || Date.now() - cached.at > FEED_BODY_TTL_MS) {
+    const auths = await loadAuths(userId);
+    const page = await Promise.race([
+      fetchPage(feedUrl, auths),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('feed lento')), FEED_BODY_TIMEOUT_MS)),
+    ]);
+    if (page.status >= 400) return null;
+    cached = { at: Date.now(), xml: page.html, url: page.url };
+    feedBodies.set(feedUrl, cached);
+    if (feedBodies.size > 50) feedBodies.delete(feedBodies.keys().next().value as string);
+  }
+  const entry = feedEntryContent(cached.xml, cached.url, url);
+  return entry ? { url, ...entry } : null;
+}
+
 /** Post o articolo da leggere nell'anteprima, scaricato con i cookie dell'utente. */
 async function content(url: string, userId: string): Promise<ItemContent> {
+  // Prima il feed: è più veloce e funziona anche dove il sito blocca le pagine al server
+  const fromFeed = await contentFromFeed(url, userId).catch(() => null);
+  if (fromFeed) return fromFeed;
   const auths = await loadAuths(userId);
   const page = await fetchPage(url, auths);
   await assessAuth(page, auths);

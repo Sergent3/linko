@@ -186,6 +186,81 @@ export function parseFeed(xml: string, baseUrl: string): ParsedFeed | null {
   return { title: feedTitle, items };
 }
 
+// ── Testo completo di una voce ────────────────────────────────────────────────
+
+export interface FeedEntryContent {
+  title: string;
+  /** HTML grezzo dell'articolo, preso dal feed (il backend lo ripulisce prima di mostrarlo). */
+  html: string;
+  author?: string;
+  publishedAt?: string;
+  image?: string;
+}
+
+/** Sotto questa soglia il feed porta un estratto, non l'articolo: meglio la pagina vera. */
+export const MIN_FEED_BODY_CHARS = 400;
+
+/** Chiusure tipiche di un estratto troncato ("[…]", "Leggi tutto", "Read more"). */
+const TRUNCATED_TAIL = /(?:\[\s*(?:…|\.{3}|&#8230;)\s*\]|…|\.{3}|read more|continue reading|continua a leggere|leggi tutto|leggi il resto|leggi l['’]articolo)\s*[»>\]]*\s*$/i;
+
+/** Riga di coda che WordPress aggiunge ai feed: «The post X appeared first on Y», «L'articolo X proviene da Y». */
+const FEED_FOOTER = /(?:appeared first on|proviene da|è apparso per primo su|è stato pubblicato (?:prima )?su|first appeared on)/i;
+
+/** Forma confrontabile di un indirizzo: senza #frammento, "/" finale e maiuscole. */
+function sameUrlKey(u: string): string {
+  try {
+    const x = new URL(u);
+    return `${x.origin}${x.pathname.replace(/\/+$/, '')}${x.search}`.toLowerCase();
+  } catch {
+    return u.replace(/[#/]+$/, '').toLowerCase();
+  }
+}
+
+/**
+ * Testo completo di un articolo preso dal suo feed (content:encoded in RSS, content in Atom):
+ * serve per i siti che bloccano il server sulle pagine ma lasciano leggere il feed.
+ * null se la voce non c'è, se porta solo un estratto o se il testo è troncato.
+ */
+export function feedEntryContent(xml: string, baseUrl: string, targetUrl: string): FeedEntryContent | null {
+  if (!looksLikeFeed(xml)) return null;
+  const $ = cheerio.load(xml, { xml: true });
+  const isAtom = $('feed').length > 0;
+  const wanted = sameUrlKey(targetUrl);
+  let found: FeedEntryContent | null = null;
+
+  (isAtom ? $('feed > entry') : $('item')).slice(0, MAX_ITEMS).each((_, el) => {
+    if (found) return;
+    const $e = $(el);
+    const link = isAtom
+      ? ($e.children('link[rel="alternate"]').first().attr('href') ?? $e.children('link:not([rel])').first().attr('href') ?? $e.children('link').first().attr('href'))
+      : (clean($e.children('link').first().text()) || $e.children('link').first().attr('href'));
+    const url = absolute(link, baseUrl);
+    if (!url || sameUrlKey(url) !== wanted) return;
+
+    let html = $e.children('content\\:encoded').first().text() || (isAtom ? $e.children('content').first().text() : '');
+    if (!html.trim()) return;
+    const $body = cheerio.load(`<div id="b">${html}</div>`);
+    // La riga di coda di WordPress non fa parte dell'articolo
+    const last = $body('#b > p').last();
+    if (last.length && FEED_FOOTER.test(last.text()) && last.text().length < 300) last.remove();
+    html = $body('#b').html() ?? html;
+    const text = clean($body('#b').text());
+    if (text.length < MIN_FEED_BODY_CHARS || TRUNCATED_TAIL.test(text.slice(-80))) return;
+
+    const author = decodeHtml($e.children('dc\\:creator').first().text() || $e.children('author').children('name').first().text() || $e.children('author').first().text());
+    found = {
+      title: decodeHtml($e.children('title').first().text()),
+      html,
+      ...(author && { author }),
+      ...(toIso($e.children('pubDate').first().text() || $e.children('published').first().text() || $e.children('updated').first().text()) && {
+        publishedAt: toIso($e.children('pubDate').first().text() || $e.children('published').first().text() || $e.children('updated').first().text()),
+      }),
+      ...(entryImage($, el, url) && { image: entryImage($, el, url) }),
+    };
+  });
+  return found;
+}
+
 /** Feed dichiarati dalla pagina con <link rel="alternate" type="application/rss+xml|atom+xml">. */
 export function declaredFeeds(html: string, baseUrl: string): Array<{ url: string; title: string }> {
   const $ = cheerio.load(html);

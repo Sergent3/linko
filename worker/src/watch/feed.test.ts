@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { declaredFeeds, feedCandidates, looksLikeFeed, parseFeed } from './feed';
+import { declaredFeeds, feedCandidates, feedEntryContent, looksLikeFeed, parseFeed } from './feed';
 
 const RSS = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
@@ -150,5 +150,52 @@ describe('post senza titolo (Mastodon, Bluesky)', () => {
     expect(feed?.items[0].title).toBe('The operator of South African ports declares force majeure more');
     expect(postTitle('<p>RE: <a href="x">https://x/y</a></p><p>Ciao</p>')).toBe('Ciao');
     expect(postTitle(`<p>${'parola '.repeat(40)}</p>`).endsWith('…')).toBe(true);
+  });
+});
+
+describe('feedEntryContent', () => {
+  const body = 'Il testo completo dell\'articolo, con molte parole utili da leggere. '.repeat(10);
+  const wp = (content: string, link = 'https://sito.example/articolo-uno/') => `<?xml version="1.0"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>S</title>
+  <item><title>Articolo uno</title><link>${link}</link><dc:creator><![CDATA[Mario Rossi]]></dc:creator>
+    <pubDate>Mon, 12 Oct 2026 08:00:00 GMT</pubDate>
+    <description><![CDATA[Un breve estratto]]></description>
+    <content:encoded><![CDATA[${content}]]></content:encoded></item>
+</channel></rss>`;
+
+  it('prende il testo completo da content:encoded e toglie la riga di coda di WordPress', () => {
+    const xml = wp(`<p>${body}</p><p>L'articolo <a href="https://sito.example/articolo-uno/">Articolo uno</a> proviene da <a href="https://sito.example">Sito</a>.</p>`);
+    const c = feedEntryContent(xml, 'https://sito.example/feed/', 'https://sito.example/articolo-uno/');
+    expect(c).not.toBeNull();
+    expect(c!.title).toBe('Articolo uno');
+    expect(c!.author).toBe('Mario Rossi');
+    expect(c!.publishedAt).toBe('2026-10-12T08:00:00.000Z');
+    expect(c!.html).toContain('Il testo completo');
+    expect(c!.html).not.toContain('proviene da');
+  });
+
+  it('riconosce la voce anche se l\'indirizzo cambia per la barra finale o il frammento', () => {
+    const xml = wp(`<p>${body}</p>`);
+    expect(feedEntryContent(xml, 'https://sito.example/feed/', 'https://sito.example/articolo-uno#commenti')).not.toBeNull();
+    expect(feedEntryContent(xml, 'https://sito.example/feed/', 'https://sito.example/articolo-uno')).not.toBeNull();
+    expect(feedEntryContent(xml, 'https://sito.example/feed/', 'https://sito.example/altro/')).toBeNull();
+  });
+
+  it('con un estratto breve non sostituisce la pagina', () => {
+    expect(feedEntryContent(wp('<p>Solo un riassunto di poche parole.</p>'), 'https://sito.example/feed/', 'https://sito.example/articolo-uno/')).toBeNull();
+  });
+
+  it('scarta il testo troncato ("Leggi tutto", "[…]")', () => {
+    expect(feedEntryContent(wp(`<p>${body}</p><p>Leggi tutto</p>`), 'https://sito.example/feed/', 'https://sito.example/articolo-uno/')).toBeNull();
+    expect(feedEntryContent(wp(`<p>${body.trim()} [&#8230;]</p>`), 'https://sito.example/feed/', 'https://sito.example/articolo-uno/')).toBeNull();
+  });
+
+  it('legge anche Atom (content) e ignora ciò che non è un feed', () => {
+    const atom = `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>F</title>
+      <entry><title>Voce</title><link rel="alternate" href="https://sito.example/voce"/><updated>2026-10-11T10:00:00Z</updated>
+      <content type="html">&lt;p&gt;${body.replace(/'/g, '&#39;')}&lt;/p&gt;</content></entry></feed>`;
+    const c = feedEntryContent(atom, 'https://sito.example/atom.xml', 'https://sito.example/voce');
+    expect(c?.html).toContain('Il testo completo');
+    expect(feedEntryContent('<html><body>no</body></html>', 'https://sito.example/', 'https://sito.example/voce')).toBeNull();
   });
 });
