@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../config', () => ({ config: {} }));
-import { clampText, looksItalian, packSummary, parseBullets, parseSummary, plainText, unpackSummary } from './summary';
+import { clampText, dropCutTail, dropFragment, finishSentence, looksItalian, packSummary, parseBullets, parseSummary, plainText, unpackSummary } from './summary';
 
 describe('parseBullets', () => {
   it('toglie i segni di elenco e il grassetto', () => {
@@ -68,5 +68,74 @@ describe('looksItalian', () => {
     expect(looksItalian('Nayib Bukele, presidente de El Salvador, desplegó más de 2.000 militares y helicópteros en Haití para rescatar a cuatro técnicos.')).toBe(false);
     expect(looksItalian('The company announced a partnership with the government and is expected to deliver the first units next year.')).toBe(false);
     expect(looksItalian('Статья рассказывает, зачем шах Ирана покупал оружие и у СССР, и у США.')).toBe(false);
+  });
+});
+
+describe('finishSentence', () => {
+  const frase = (n: number) => `Questa è la frase numero ${n} del riassunto, con abbastanza parole per fare lunghezza.`;
+
+  it('lascia intatto il testo entro il limite', () => {
+    expect(finishSentence('Una frase breve.')).toBe('Una frase breve.');
+  });
+
+  it('se il limite cade dentro una frase, la lascia finire', () => {
+    const text = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(frase).join(' ');
+    const out = finishSentence(text, 700);
+    expect(out.length).toBeGreaterThan(700);
+    expect(out.endsWith('.')).toBe(true);
+    // e non è più lungo del necessario: finisce alla prima frase conclusa dopo il limite
+    expect(text.slice(out.length).trim().startsWith('Questa')).toBe(true);
+  });
+
+  it('non scambia il punto di un numero decimale per la fine della frase', () => {
+    const lungo = `${'Parola '.repeat(95)}ha raggiunto il valore di 3.5 milioni di euro nel periodo. Poi si è fermata.`;
+    const out = finishSentence(lungo, 700);
+    expect(out).toContain('3.5 milioni di euro nel periodo.');
+    expect(out.endsWith('periodo.')).toBe(true);
+  });
+
+  it('se la frase non finisce entro il massimo, torna all\'ultima frase completa prima del limite', () => {
+    const text = `${frase(1)} ${frase(2)} ${frase(3)} ${frase(4)} ${frase(5)} ${frase(6)} ${frase(7)} ${frase(8)} ${'senza fine '.repeat(300)}`;
+    const out = finishSentence(text, 700, 900);
+    expect(out.endsWith('.')).toBe(true);
+    expect(out.length).toBeLessThan(700);
+  });
+
+  it('senza punteggiatura taglia a fine parola con i puntini', () => {
+    const out = finishSentence('parola '.repeat(300), 700, 900);
+    expect(out.endsWith('…')).toBe(true);
+    expect(out.length).toBeLessThanOrEqual(701);
+    expect(out).not.toMatch(/paro…$/);
+  });
+
+  it('accetta le virgolette dopo il punto come parte della chiusura', () => {
+    const text = `${'Parola '.repeat(110)}ha detto: «Basta così.» Poi è uscito di scena.`;
+    expect(finishSentence(text, 700).endsWith('«Basta così.»')).toBe(true);
+  });
+});
+
+describe('dropFragment', () => {
+  it('lascia il testo che finisce bene', () => {
+    expect(dropFragment('Prima frase completa e abbastanza lunga da essere una frase vera e propria. Seconda frase finita.')).toMatch(/Seconda frase finita\.$/);
+  });
+  it('toglie la frase rimasta a metà', () => {
+    const out = dropFragment('Prima frase completa e abbastanza lunga da essere una frase vera e propria. Seconda che si interrompe a met');
+    expect(out.endsWith('vera e propria.')).toBe(true);
+  });
+});
+
+describe('dropCutTail', () => {
+  it('senza conclusione scarta l\'ultimo punto rimasto a metà', () => {
+    const s = dropCutTail({ bullets: ['Primo punto completo.', 'Secondo punto completo.', 'Terzo che si interrompe a met'], conclusion: '' });
+    expect(s.bullets).toEqual(['Primo punto completo.', 'Secondo punto completo.']);
+  });
+  it('scarta la conclusione se è incompleta, e l\'ultimo punto se anch\'esso a metà', () => {
+    const s = dropCutTail({ bullets: ['Punto uno.', 'Punto due che si ferma a me'], conclusion: 'Il senso complessivo è che' });
+    expect(s.conclusion).toBe('');
+    expect(s.bullets).toEqual(['Punto uno.']);
+  });
+  it('lascia stare un riassunto già completo', () => {
+    const s = dropCutTail({ bullets: ['Punto uno.', 'Punto due.'], conclusion: 'Tutto chiaro.' });
+    expect(s).toEqual({ bullets: ['Punto uno.', 'Punto due.'], conclusion: 'Tutto chiaro.' });
   });
 });

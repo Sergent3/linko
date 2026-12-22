@@ -122,7 +122,53 @@ export function looksItalian(text: string): boolean {
   return it > other;
 }
 
-async function chat(messages: { role: string; content: string }[], maxTokens = 1100): Promise<string> {
+// Chiusura di una frase: . ! ? … seguiti da eventuali virgolette/parentesi, poi spazio o fine testo
+const SENTENCE_END = /[.!?…]["”»')\]]*(?=\s|$)/g;
+const ENDS_CLEAN = /[.!?…:]["”»')\]]*$/;
+
+/**
+ * Porta un testo al limite "morbido": se lo supera, la frase in corso si lascia finire
+ * (fino a hard caratteri) invece di tagliarla a metà. Senza una fine frase raggiungibile
+ * si torna all'ultima frase completa prima del limite, e solo in mancanza a un confine di parola.
+ */
+export function finishSentence(text: string, soft = 700, hard = 1500): string {
+  const t = text.trim();
+  if (t.length <= soft) return t;
+  const ends: number[] = [];
+  for (const m of t.matchAll(SENTENCE_END)) ends.push(m.index! + m[0].length);
+  const after = ends.find((e) => e >= soft && e <= hard);
+  if (after) return t.slice(0, after).trim();
+  const before = [...ends].reverse().find((e) => e < soft && e >= 60);
+  if (before) return t.slice(0, before).trim();
+  const cut = t.slice(0, soft);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), 40)).trim()}…`;
+}
+
+/** Toglie il pezzo finale lasciato a metà quando il modello è stato fermato dal limite di token. */
+export function dropFragment(text: string): string {
+  const t = text.trim();
+  if (ENDS_CLEAN.test(t)) return t;
+  const ends: number[] = [];
+  for (const m of t.matchAll(SENTENCE_END)) ends.push(m.index! + m[0].length);
+  const last = ends[ends.length - 1];
+  return last && last >= 60 ? t.slice(0, last).trim() : t;
+}
+
+/** Riassunto a punti fermato dal limite: via l'ultima riga rimasta a metà (e la conclusione se incompleta). */
+export function dropCutTail(s: Summary): Summary {
+  const conclusion = s.conclusion && !ENDS_CLEAN.test(s.conclusion.trim()) ? '' : s.conclusion;
+  const bullets = [...s.bullets];
+  // Se la conclusione non è arrivata (o era a metà), anche l'ultimo punto può essere stato interrotto
+  if (!conclusion && bullets.length > 1 && !ENDS_CLEAN.test(bullets[bullets.length - 1].trim())) bullets.pop();
+  return { bullets, conclusion };
+}
+
+async function chat(messages: { role: string; content: string }[], maxTokens = 2000): Promise<string> {
+  return (await chatRaw(messages, maxTokens)).text;
+}
+
+/** Come chat(), ma dice anche se la risposta si è fermata per il limite di token (finish_reason "length"). */
+async function chatRaw(messages: { role: string; content: string }[], maxTokens = 2000): Promise<{ text: string; cut: boolean }> {
   let res: Response;
   try {
     res = await fetch(`${config.DEEPSEEK_BASE_URL}/chat/completions`, {
@@ -141,8 +187,11 @@ async function chat(messages: { role: string; content: string }[], maxTokens = 1
     console.error(`[summary] DeepSeek ${res.status}: ${detail.slice(0, 300)}`);
     throw new AppError(502, `DeepSeek: ${reason}`);
   }
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-  return data.choices?.[0]?.message?.content ?? '';
+  const data = (await res.json()) as { choices?: { message?: { content?: string }; finish_reason?: string }[] };
+  const choice = data.choices?.[0];
+  const cut = choice?.finish_reason === 'length';
+  if (cut) console.warn(`[summary] risposta fermata dal limite di ${maxTokens} token`);
+  return { text: choice?.message?.content ?? '', cut };
 }
 
 const BRIEF_SYSTEM = [
@@ -157,7 +206,7 @@ const BRIEF_REMINDER = 'Ora scrivi in italiano, in due o tre frasi, di cosa trat
 function cleanBrief(answer: string): string {
   return answer
     .split('\n').map((l) => l.trim().replace(/^([-*•·]|\d+[.)])\s+/, '')).filter(Boolean).join(' ')
-    .replace(/\*\*/g, '').replace(/\s+/g, ' ').trim().slice(0, 700);
+    .replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
 }
 
 /** Riassunto breve "di cosa tratta" (2-3 frasi). Più corto ed economico di summarize(). */
@@ -165,16 +214,18 @@ export async function summarizeBrief(title: string, text: string): Promise<strin
   if (!config.DEEPSEEK_API_KEY) throw new AppError(503, 'Riassunto non disponibile: manca DEEPSEEK_API_KEY nel server');
   const body = clampText(text);
   if (body.length < 200) throw new AppError(422, 'Il testo dell\'anteprima è troppo corto per un riassunto');
-  let brief = cleanBrief(await chat([
+  const raw = await chatRaw([
     { role: 'system', content: BRIEF_SYSTEM },
     { role: 'user', content: `Titolo: ${title}\n\n${body}\n\n---\n${BRIEF_REMINDER}` },
-  ], 400));
+  ], 800);
+  // Fermato dal limite: via la frase rimasta a metà. Altrimenti la frase in corso si lascia finire.
+  let brief = finishSentence(raw.cut ? dropFragment(cleanBrief(raw.text)) : cleanBrief(raw.text));
   if (!brief) throw new AppError(502, 'DeepSeek ha risposto senza riassunto');
   if (!looksItalian(brief)) {
-    const translated = cleanBrief(await chat([
+    const translated = finishSentence(cleanBrief(await chat([
       { role: 'system', content: 'Traduci in italiano, nelle stesse frasi. Rispondi solo con la traduzione.' },
       { role: 'user', content: brief },
-    ], 400).catch(() => ''));
+    ], 800).catch(() => '')));
     if (translated) brief = translated;
   }
   return brief;
@@ -184,10 +235,12 @@ export async function summarize(title: string, text: string): Promise<Summary> {
   if (!config.DEEPSEEK_API_KEY) throw new AppError(503, 'Riassunto non disponibile: manca DEEPSEEK_API_KEY nel server');
   const body = clampText(text);
   if (body.length < 200) throw new AppError(422, 'Il testo dell\'anteprima è troppo corto per un riassunto');
-  let summary = parseSummary(await chat([
+  const raw = await chatRaw([
     { role: 'system', content: SYSTEM_PROMPT },
     { role: 'user', content: `Titolo: ${title}\n\n${body}\n\n---\n${FINAL_REMINDER}` },
-  ]));
+  ]);
+  // Fermato dal limite di token: niente riga lasciata a metà
+  let summary = raw.cut ? dropCutTail(parseSummary(raw.text)) : parseSummary(raw.text);
   if (summary.bullets.length === 0) throw new AppError(502, 'DeepSeek ha risposto senza riassunto');
   if (!looksItalian([...summary.bullets, summary.conclusion].join(' '))) {
     const lines = summary.bullets.map((b) => `- ${b}`);
