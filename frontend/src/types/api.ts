@@ -160,6 +160,8 @@ export interface WatchSource {
   category: string | null;
   position: number;
   delivery: WatchDelivery;
+  /** Da non perdere: i non letti in cima alla Rivista. */
+  mustRead?: boolean;
   /** Chi scarica la pagina: il server, o l'estensione nel browser per i siti con verifica anti-bot */
   fetcher: WatchFetcher;
   intervalMinutes: number;
@@ -246,10 +248,32 @@ export interface MagazineSection {
   total: number;
   sources: number;
   items: MagazineItem[];
+  /** Solo "In evidenza": dettagli della storia di ogni scheda (leadId = id della scheda). */
+  stories?: MagazineStory[];
+  /** Solo "In evidenza": quante storie ci sono nella sezione, in tutto. */
+  storyCount?: number;
+}
+
+export type StoryReason = { kind: 'coverage'; outlets: number } | { kind: 'affinity' } | { kind: 'rare' } | { kind: 'new' };
+
+/** Lo stesso fatto ripreso da più fonti: la scheda è il primo articolo arrivato. */
+export interface MagazineStory {
+  leadId: string;
+  score: number;
+  /** Testate diverse che la riprendono. */
+  outlets: number;
+  /** Articoli in tutto (anche ripetuti dalla stessa testata). */
+  size: number;
+  reasons: StoryReason[];
+  newest: string;
+  /** Le altre testate, una voce ciascuna. */
+  members: { id: string; title: string; titleIt: string | null; url: string; outlet: string; source: string; listedAt: string }[];
+  /** Tutti gli articoli della storia, per segnarli letti insieme. */
+  memberIds: string[];
 }
 
 /** Argomento (categoria) della rivista, con i non letti del periodo; hiddenFromAll = non compare nella rivista intera. */
-export interface MagazineTopic { category: string | null; total: number; hiddenFromAll: boolean }
+export interface MagazineTopic { category: string | null; total: number; hiddenFromAll: boolean; /** Schede in «Tutti» scelte dall'utente (null = predefinito). */ allLimit?: number | null }
 
 /** search: solo con una ricerca (q); complete = i risultati contengono tutte le parole. */
 export interface MagazineResponse {
@@ -257,7 +281,14 @@ export interface MagazineResponse {
   topics: MagazineTopic[];
   sections: MagazineSection[];
   search?: { complete: boolean; terms: string[][]; concepts: string[][] };
+  /** Fonti "da non perdere" (id). */
+  mustReadSources?: string[];
+  /** Solo nella Rivista intera: i non letti delle fonti da non perdere (ultime due settimane). */
+  mustRead?: { total: number; items: MagazineItem[] };
 }
+
+/** Pro e contro di un articolo (DeepSeek). */
+export interface ProCon { thesis: string; pro: string[]; contro: string[]; verify: string[]; counterQuery: string; cached: boolean }
 
 /** Contenuto di un elemento per l'anteprima (HTML già ripulito dal backend). */
 export interface WatchItemContent {
@@ -382,6 +413,8 @@ export interface UpdateWatchSourceDto {
   delivery?: WatchDelivery;
   fetcher?: WatchFetcher;
   isActive?: boolean;
+  /** Da non perdere: i non letti in cima alla Rivista. */
+  mustRead?: boolean;
 }
 
 export interface CreateWatchSourceDto {

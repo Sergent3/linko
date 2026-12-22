@@ -8,6 +8,12 @@ import type { WatchItem } from '@/types/api';
 
 const when = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
+function formatStamp(iso: string): string {
+  const t = new Date(iso);
+  if (Number.isNaN(t.getTime())) return '';
+  return when.format(t);
+}
+
 function excerpt(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > 220 ? `${flat.slice(0, 220).trimEnd()}…` : flat;
@@ -69,11 +75,12 @@ export default function WeekList({ sourceId, onOpen }: { sourceId: string; onOpe
           {rows.map((item) => {
             const paper = asPaper(item.paper);
             const stamp = item.publishedAt ?? item.listedAt;
+            const label = formatStamp(stamp) || formatStamp(item.listedAt);
             return (
               <li key={item.id}>
                 <button type="button" className={`week-row ${item.isRead ? 'is-read' : ''}`} onClick={() => open(item)}>
                   <span className="week-kicker">
-                    <time dateTime={stamp}>{when.format(new Date(stamp))}</time>
+                    <time dateTime={stamp}>{label}</time>
                     {paper && <span>{sourceLabel(paper.source)}{paper.id ? ` · ${paper.id}` : ''}</span>}
                     {paper && paper.categories.length > 0 && <span>{paper.categories.slice(0, 3).join(' · ')}</span>}
                   </span>

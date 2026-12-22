@@ -1,13 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookmarkPlus, ChevronLeft, ChevronRight, Circle, ExternalLink, Languages, MonitorSmartphone, Pause, Play, RefreshCw, Search, Sparkles, Square, Volume2, X } from 'lucide-react';
+import { BookmarkPlus, ChevronLeft, ChevronRight, Circle, ExternalLink, Languages, MonitorSmartphone, Pause, Play, RefreshCw, Scale, Search, Sparkles, Square, Volume2, X } from 'lucide-react';
 import { watchApi } from '@/lib/api';
 import { asPaper, escapeHtml } from '@/lib/paper';
 import { translateHtml, translateTexts } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
 import { rememberViewerPreview } from '@/lib/viewer-return';
 import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
+import WebSimilar from '@/components/updates/WebSimilar';
+import ProConPanel from '@/components/updates/ProConPanel';
 import PaperPanel from '@/components/updates/PaperPanel';
 import { ItemTags } from '@/components/updates/SearchChips';
 import { ITEM_TAGGED_EVENT, OPEN_CHIP_EVENT, type ItemTaggedDetail } from '@/components/updates/SelectionTagger';
@@ -123,6 +125,9 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
   const [summary, setSummary] = useState<Summary | null>(summaries.get(item.id) ?? null);
   const [summarizing, setSummarizing] = useState(false);
   const [summaryError, setSummaryError] = useState('');
+  // Pro e contro: pannello aperto per questo articolo
+  const [showProCon, setShowProCon] = useState(false);
+  useEffect(() => { setShowProCon(false); }, [item.id]);
   // Lettura: avanzamento nello scroll e dimensione del testo (ricordata per questo browser)
   const [progress, setProgress] = useState(0);
   const [fontScale, setFontScale] = useState(1);
@@ -370,6 +375,25 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     if (!similar && !similarLoading) loadSimilar(item.id);
   }
 
+  // Ripiego quando il server non riesce a leggere la pagina: il viewer remoto è il browser
+  // dell'utente, con i login e le verifiche anti-bot già superate. Il sito resta come secondaria.
+  const openFallback = (
+    <div className="mt-2 flex flex-wrap gap-2">
+      {viewerAvailable && (
+        <a
+          href={viewerItemHref(item.id, viewerBack ?? backHere())}
+          className="btn btn-sm btn-primary"
+          onClick={() => rememberViewerPreview(item, viewerBack ?? backHere())}
+        >
+          <MonitorSmartphone size={14} aria-hidden="true" /> Apri nel viewer remoto
+        </a>
+      )}
+      <a href={item.url} target="_blank" rel="noopener noreferrer" className="btn btn-sm btn-secondary">
+        <ExternalLink size={14} aria-hidden="true" /> Apri sul sito
+      </a>
+    </div>
+  );
+
   return (
     <aside className="item-preview" aria-label="Anteprima">
       <div className="item-preview-bar">
@@ -424,6 +448,18 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             {summarizing
               ? <span className="spinner" style={{ width: 14, height: 14 }} aria-hidden="true" />
               : <Sparkles size={16} aria-hidden="true" style={summary ? { color: 'var(--accent-text)' } : undefined} />}
+          </button>
+        )}
+        {(paper || (content && content.html.trim())) && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setShowProCon((v) => !v)}
+            aria-pressed={showProCon}
+            aria-label={showProCon ? 'Nascondi pro e contro' : 'Pro e contro con AI'}
+            title={showProCon ? 'Nascondi pro e contro' : 'Pro e contro: argomenti a favore e contro, con AI'}
+          >
+            <Scale size={16} aria-hidden="true" style={showProCon ? { color: 'var(--accent-text)' } : undefined} />
           </button>
         )}
         {ttsSupported && content && content.html.trim() && (
@@ -508,6 +544,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             {similar && !similarLoading && similar.length === 0 && (
               <p className="text-xs text-fg-muted mt-2">Nessun altro aggiornamento sullo stesso tema.</p>
             )}
+            <WebSimilar key={item.id} item={item} />
             {similar && similar.length > 0 && (
               <ul className="item-similar-list">
                 {similar.map((s) => {
@@ -539,7 +576,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             )}
           </section>
         )}
-        <h2 className="text-lg font-semibold text-fg-strong leading-snug">
+        <h2 className="reader-title text-fg-strong">
           <a href={item.url} target="_blank" rel="noopener noreferrer" className="hover:underline" draggable={false}>{heading}</a>
         </h2>
         <p className="text-xs text-fg-faint mt-1">
@@ -621,6 +658,15 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
           </section>
         )}
 
+        {showProCon && (
+          <ProConPanel
+            key={item.id}
+            itemId={item.id}
+            html={paper ? `<p>${escapeHtml(paper.abstract)}</p>` : content?.html || undefined}
+            onClose={() => setShowProCon(false)}
+          />
+        )}
+
         {loading && (
           <div className="flex justify-center py-10" aria-busy="true">
             <div className="spinner" aria-label="Caricamento dell'anteprima…" />
@@ -629,11 +675,8 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
         {error && (
           <div className="alert-error mt-4" role="alert">
             Anteprima non disponibile: {error}
-            <div className="mt-2">
-              <a href={item.url} target="_blank" rel="noopener noreferrer" className="btn btn-sm btn-secondary">
-                <ExternalLink size={14} aria-hidden="true" /> Apri sul sito
-              </a>
-            </div>
+            <p className="text-xs mt-1 opacity-80">Il server non riesce a scaricare questa pagina (login o verifica anti-bot): nel viewer remoto, col tuo browser, di solito si apre.</p>
+            {openFallback}
           </div>
         )}
         {paper && !loading && (
@@ -650,7 +693,10 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
               // La traduzione cambia solo i nodi di testo (translateHtml)
               <div className="item-preview-content" ref={contentRef} lang={translated ? 'it' : undefined} style={{ fontSize: `${(15 * fontScale).toFixed(1)}px` }} dangerouslySetInnerHTML={{ __html: html }} />
             ) : (
-              <p className="text-sm text-fg-muted mt-4">Questa pagina non ha un testo leggibile in anteprima: aprila sul sito.</p>
+              <div className="mt-4">
+                <p className="text-sm text-fg-muted">Questa pagina non ha un testo leggibile in anteprima (spesso serve un login o il sito blocca il server).</p>
+                {openFallback}
+              </div>
             )}
           </>
         )}

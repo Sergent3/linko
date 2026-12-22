@@ -5,8 +5,8 @@ import Link from 'next/link';
 import {
   Plus, ExternalLink, BookmarkPlus, EyeOff, Check, CheckCheck, RefreshCw, Pause, Play, Trash2, AlertTriangle, Circle, Rss, LayoutList, KeyRound, MessagesSquare, Pencil,
   ChevronRight, ChevronDown, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, Search, Keyboard, X,
-  ArrowUpDown, Folder, FolderPlus, Eye, GripVertical, Bell, Newspaper, Puzzle, ArrowRightLeft,
-  MonitorSmartphone, FilterX, Youtube, Globe,
+  ArrowUpDown, Folder, FolderPlus, Eye, GripVertical, Bell, Newspaper, GraduationCap, Puzzle, ArrowRightLeft,
+  MonitorSmartphone, FilterX, Youtube, Globe, Star,
 } from 'lucide-react';
 import AddSourceWizard from '@/components/updates/AddSourceWizard';
 import Modal from '@/components/ui/Modal';
@@ -31,6 +31,10 @@ import type { SourceType, DomainMove, Folder as BookmarkFolder, ItemTag, SiteCre
 const PAGE_SIZE = 50;
 // Righe per pagina dentro un giorno (es. "Oggi"): oltre, il giorno ha le sue pagine
 const DAY_PAGE_SIZE = 20;
+// All'apertura la lista non monta migliaia di siti: in panoramica solo i più pieni,
+// nella colonna Fonti un tratto, il resto arriva scorrendo.
+const OVERVIEW_SITES = 8;
+const SIDE_PAGE = 40;
 
 /* ── Posizione nella lista ──────────────────────────────────────────────────
  * Uscendo dalla pagina (viewer, altra pagina di Linko, sito aperto nella stessa
@@ -360,6 +364,13 @@ export default function UpdatesPage() {
   // anche quando poi si sceglie una di quelle fonti o uno dei suoi siti
   const [scopeCategory, setScopeCategory] = useState<string | null>(null);
   const [onlyUnread, setOnlyUnread] = useState(false);
+  // Filtro stella: solo le fonti "da non perdere" (colonna Fonti e aggiornamenti), ricordato nel browser
+  const [onlyStarred, setOnlyStarred] = useState(false);
+  useEffect(() => { try { setOnlyStarred(localStorage.getItem('linko_sources_starred') === '1'); } catch { /* storage non disponibile */ } }, []);
+  const toggleOnlyStarred = () => setOnlyStarred((v) => {
+    try { localStorage.setItem('linko_sources_starred', v ? '0' : '1'); } catch { /* ignora */ }
+    return !v;
+  });
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [showWizard, setShowWizard] = useState(false);
@@ -371,8 +382,10 @@ export default function UpdatesPage() {
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
   const layoutMenuRef = useRef<HTMLDivElement>(null);
   const sourceListRef = useRef<HTMLUListElement>(null);
+  const sideSentinelRef = useRef<HTMLLIElement>(null);
   const sourceSearchRef = useRef<HTMLInputElement>(null);
   const [sourceQuery, setSourceQuery] = useState('');
+  const [sideShown, setSideShown] = useState(SIDE_PAGE);
   // Ricerca negli aggiornamenti (della selezione attiva): itemQuery è il testo digitato, searchQ quello inviato (con ritardo)
   const itemSearchRef = useRef<HTMLInputElement>(null);
   const [itemQuery, setItemQuery] = useState('');
@@ -530,7 +543,8 @@ export default function UpdatesPage() {
     tagId: activeTag?.id,
     ...(activeSource ? { sourceId: activeSource } : activeSite ? { domain: activeSite } : activeCategory ? { category: activeCategory } : {}),
     unread: onlyUnread ? true : undefined,
-  }), [activeSource, activeSite, activeCategory, onlyUnread, searchQ, activeTag]);
+    mustRead: onlyStarred ? true : undefined,
+  }), [activeSource, activeSite, activeCategory, onlyUnread, searchQ, activeTag, onlyStarred]);
 
   // Ultimo caricamento partito: le risposte di quelli precedenti (filtri di prima) si scartano
   const loadSeq = useRef(0);
@@ -967,7 +981,9 @@ export default function UpdatesPage() {
     const bySite = new Map<string, WatchSource[]>();
     for (const s of sourceList) {
       const site = siteOf(s.url);
-      bySite.set(site, [...(bySite.get(site) ?? []), s]);
+      const list = bySite.get(site);
+      if (list) list.push(s);
+      else bySite.set(site, [s]);
     }
     return [...bySite].map(([site, list]) => ({ site, sources: list, unread: list.reduce((n, x) => n + x.unreadCount, 0) }));
   }, [sourceList]);
@@ -989,7 +1005,9 @@ export default function UpdatesPage() {
       const sites = byCategory.get(cat) ?? new Map<string, WatchSource[]>();
       byCategory.set(cat, sites);
       const site = siteOf(s.url);
-      sites.set(site, [...(sites.get(site) ?? []), s]);
+      const bucket = sites.get(site);
+      if (bucket) bucket.push(s);
+      else sites.set(site, [s]);
     }
     const out = [...byCategory].map(([category, sites]) => {
       const siteGroups = [...sites].map(([site, srcs]) => ({ site, sources: srcs, unread: srcs.reduce((n, x) => n + x.unreadCount, 0) }));
@@ -1016,21 +1034,31 @@ export default function UpdatesPage() {
   // È un riepilogo di sola lettura con salto rapido: non altera i filtri né l'albero delle Fonti.
   const overview = useMemo(
     () => sections
-      .map((sec) => ({
-        key: sec.category ?? NO_CATEGORY,
-        label: sec.category ?? 'Senza categoria',
-        unread: sec.unread,
-        sites: sec.groups.filter((g) => g.unread > 0).sort((a, b) => b.unread - a.unread),
-      }))
+      .map((sec) => {
+        const sites = sec.groups.filter((g) => g.unread > 0).sort((a, b) => b.unread - a.unread);
+        return {
+          key: sec.category ?? NO_CATEGORY,
+          label: sec.category ?? 'Senza categoria',
+          unread: sec.unread,
+          sites: sites.slice(0, OVERVIEW_SITES),
+          rest: Math.max(0, sites.length - OVERVIEW_SITES),
+        };
+      })
       .filter((sec) => sec.sites.length > 0),
     [sections],
   );
-  const overviewTotal = overview.reduce((n, sec) => n + sec.sites.length, 0);
+  const overviewTotal = overview.reduce((n, sec) => n + sec.sites.length + sec.rest, 0);
 
   // Ricerca nella colonna Fonti: per nome, indirizzo, sito o categoria
   const query = fold(sourceQuery.trim());
   const visibleSections = useMemo(() => {
-    const scoped = scopeCategory ? sections.filter((sec) => (sec.category ?? NO_CATEGORY) === scopeCategory) : sections;
+    const inScope = scopeCategory ? sections.filter((sec) => (sec.category ?? NO_CATEGORY) === scopeCategory) : sections;
+    // Filtro stella: restano solo le fonti da non perdere
+    const scoped = onlyStarred
+      ? inScope
+        .map((sec) => ({ ...sec, groups: sec.groups.map((g) => ({ ...g, sources: g.sources.filter((s) => s.mustRead) })).filter((g) => g.sources.length > 0) }))
+        .filter((sec) => sec.groups.length > 0)
+      : inScope;
     if (!query) return scoped;
     return scoped
       .map((sec) => {
@@ -1046,9 +1074,32 @@ export default function UpdatesPage() {
         return { ...sec, groups: groupsF };
       })
       .filter((sec) => sec.groups.length > 0);
-  }, [sections, query, scopeCategory]);
+  }, [sections, query, scopeCategory, onlyStarred]);
   const visibleGroups = visibleSections.flatMap((sec) => sec.groups);
   const flatVisibleSources = visibleGroups.flatMap((g) => g.sources);
+  // La colonna monta un tratto di siti: il resto entra quando il fondo della lista entra in vista.
+  useEffect(() => { setSideShown(SIDE_PAGE); }, [query, scopeCategory, onlyStarred]);
+  const sideSections = useMemo(() => {
+    let left = sideShown;
+    const out: Section[] = [];
+    for (const sec of visibleSections) {
+      if (left <= 0) break;
+      const groups = sec.groups.slice(0, left);
+      left -= groups.length;
+      if (groups.length > 0) out.push({ ...sec, groups });
+    }
+    return out;
+  }, [visibleSections, sideShown]);
+  useEffect(() => {
+    const node = sideSentinelRef.current;
+    const root = sourceListRef.current;
+    if (!node || !root || sideShown >= visibleGroups.length) return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) setSideShown((n) => Math.min(n + SIDE_PAGE, visibleGroups.length));
+    }, { root, rootMargin: '240px' });
+    io.observe(node);
+    return () => io.disconnect();
+  }, [sideShown, visibleGroups.length]);
 
   function toggleCategory(key: string) {
     const set = new Set(layout.collapsedCategories);
@@ -1070,6 +1121,16 @@ export default function UpdatesPage() {
     const previous = offKinds;
     const next = new Set(offKinds);
     const key = category && !offKinds.has(kind) ? `${kind}|${category}` : kind;
+    // Spegnere un tipo ovunque nasconde intere categorie (Rivista compresa): si chiede conferma
+    if (key === kind && !next.has(key)) {
+      const label = (KIND_TOGGLES.find((k) => k.kind === kind)?.label ?? kind).toLowerCase();
+      const ok = await ui.confirm({
+        title: `Spegnere ${label} ovunque?`,
+        message: <>Gli aggiornamenti di <strong>tutte</strong> le fonti di questo tipo spariscono da Lista, Rivista e Paper, in ogni categoria (si continuano a controllare). Per spegnerli in una sola categoria, aprila prima.</>,
+        confirmLabel: 'Spegni ovunque',
+      });
+      if (!ok) return;
+    }
     if (next.has(key)) next.delete(key); else next.add(key);
     setOffKinds(next);
     // La fonte aperta è di un tipo appena spento: si torna alla categoria o a tutte
@@ -1298,7 +1359,7 @@ export default function UpdatesPage() {
     if (!sourceList.some((x) => siteOf(x.url) === site && (x.category ?? NO_CATEGORY) === scopeCategory)) setScopeCategory(null);
   }
 
-  const hasFilters = !!(activeSource || activeSite || activeCategory || scopeCategory || onlyUnread || itemQuery || searchQ || activeTag || sourceQuery);
+  const hasFilters = !!(activeSource || activeSite || activeCategory || scopeCategory || onlyUnread || itemQuery || searchQ || activeTag || sourceQuery || onlyStarred);
 
   /** Torna a tutti gli aggiornamenti di tutte le fonti, senza ricerca. */
   function resetFilters() {
@@ -1313,7 +1374,25 @@ export default function UpdatesPage() {
     setActiveTag(null);
     setSourceQuery('');
     setCursorId(null);
+    // Anche il filtro stella: "Rimuovi filtri" deve riportare a tutto
+    if (onlyStarred) toggleOnlyStarred();
   }
+
+  /** Da non perdere: i non letti della fonte restano in cima alla Rivista finché non si leggono. */
+  async function toggleMustRead(sourceId: string) {
+    const s = (sources ?? []).find((x) => x.id === sourceId);
+    if (!s) return;
+    const on = !s.mustRead;
+    setSources((prev) => prev && prev.map((x) => (x.id === sourceId ? { ...x, mustRead: on } : x)));
+    try {
+      await watchApi.updateSource(sourceId, { mustRead: on });
+      ui.toast(on ? `${s.name}: da non perdere. I suoi articoli non letti restano in cima alla Rivista` : `${s.name} non è più tra quelle da non perdere`);
+    } catch {
+      setSources((prev) => prev && prev.map((x) => (x.id === sourceId ? { ...x, mustRead: !on } : x)));
+      ui.toast('Modifica non salvata. Riprova.', { kind: 'error' });
+    }
+  }
+  const mustReadIds = useMemo(() => new Set((sources ?? []).filter((x) => x.mustRead).map((x) => x.id)), [sources]);
 
   async function toggleActive(s: WatchSource) {
     try {
@@ -1794,6 +1873,17 @@ export default function UpdatesPage() {
                       {s.delivery === 'DIGEST' && <Newspaper size={12} className="shrink-0 text-fg-faint" aria-label="Riepilogo giornaliero" />}
                       {s.unreadCount > 0 && <span className="badge badge-soft">{s.unreadCount}</span>}
                     </button>
+                    {/* Da non perdere: sempre visibile, anche su telefono */}
+                    <button
+                      type="button"
+                      className={`icon-btn icon-btn-sm shrink-0 source-star ${s.mustRead ? 'must-read-on' : ''}`}
+                      onClick={() => void toggleMustRead(s.id)}
+                      aria-pressed={!!s.mustRead}
+                      aria-label={s.mustRead ? `${s.name}: togli da “Da non perdere”` : `${s.name}: da non perdere`}
+                      title={s.mustRead ? 'Da non perdere: clic per togliere' : 'Da non perdere: i suoi articoli in cima alla Rivista finché non li leggi'}
+                    >
+                      <Star size={13} aria-hidden="true" fill={s.mustRead ? 'currentColor' : 'none'} />
+                    </button>
                     {/* Sempre visibile (non solo al passaggio del mouse) quando ci sono non letti */}
                     {s.unreadCount > 0 && (
                       <button
@@ -1919,6 +2009,16 @@ export default function UpdatesPage() {
                     {it.source.name}
                   </a>
                 )}
+              <button
+                type="button"
+                className={`item-star ${mustReadIds.has(it.sourceId) ? 'must-read-on' : ''}`}
+                onClick={(e) => { e.stopPropagation(); void toggleMustRead(it.sourceId); }}
+                aria-pressed={mustReadIds.has(it.sourceId)}
+                aria-label={mustReadIds.has(it.sourceId) ? `${it.source.name}: togli da “Da non perdere”` : `${it.source.name}: da non perdere`}
+                title={mustReadIds.has(it.sourceId) ? 'Da non perdere: clic per togliere' : 'Da non perdere: i suoi articoli in cima alla Rivista finché non li leggi'}
+              >
+                <Star size={11} aria-hidden="true" fill={mustReadIds.has(it.sourceId) ? 'currentColor' : 'none'} />
+              </button>
               <span aria-hidden="true">·</span>
             </>}
             <time dateTime={it.listedAt} className="tabular-nums">{fmtTime.format(new Date(it.listedAt))}</time>
@@ -2080,6 +2180,10 @@ export default function UpdatesPage() {
         <Link href={magazineHref} className="btn btn-secondary btn-sm" title={magazineCategory ? `Rivista di «${magazineCategory === NO_CATEGORY ? 'Senza categoria' : magazineCategory}»` : 'Rivista: pochi aggiornamenti per fonte, divisi per categoria'}>
           <Newspaper size={14} aria-hidden="true" />
           <span>Rivista</span>
+        </Link>
+        <Link href="/updates/papers" className="btn btn-secondary btn-sm" title="Paper: abstract e PDF, senza riassunto automatico">
+          <GraduationCap size={14} aria-hidden="true" />
+          <span>Paper</span>
         </Link>
         <div className="kind-toggles" role="group" aria-label="Tipi di fonte">
           {KIND_TOGGLES.map(({ kind, label, Icon }) => {
@@ -2281,6 +2385,16 @@ export default function UpdatesPage() {
         <nav aria-label="Fonti" className="card overflow-hidden">
           <div className="card-header flex items-center">
             <span className="flex-1">Fonti</span>
+            <button
+              type="button"
+              className={`icon-btn icon-btn-sm ${onlyStarred ? 'must-read-on is-active' : ''}`}
+              onClick={toggleOnlyStarred}
+              aria-pressed={onlyStarred}
+              aria-label={onlyStarred ? 'Mostra tutte le fonti' : 'Solo le fonti da non perdere'}
+              title={onlyStarred ? 'Filtro stella attivo: solo le fonti da non perdere e i loro aggiornamenti. Clic per vedere tutto' : 'Solo le fonti da non perdere (★) e i loro aggiornamenti'}
+            >
+              <Star size={14} aria-hidden="true" fill={onlyStarred ? 'currentColor' : 'none'} />
+            </button>
             <div className="relative" ref={sortMenuRef}>
               <button
                 type="button"
@@ -2373,7 +2487,7 @@ export default function UpdatesPage() {
                 {totalUnread > 0 && <span className="badge">{totalUnread}</span>}
               </button>
             </li>
-            {visibleSections.map((sec) => {
+            {sideSections.map((sec) => {
               const catKey = sec.category ?? NO_CATEGORY;
               const catCollapsed = hasCategories && !query && layout.collapsedCategories.includes(catKey);
               const dropKey = `c:${catKey}`;
@@ -2446,6 +2560,20 @@ export default function UpdatesPage() {
                 </li>
               );
             })}
+            {sideShown < visibleGroups.length && (
+              <li ref={sideSentinelRef} className="px-3.5 py-2 text-xs text-fg-faint">Altre fonti…</li>
+            )}
+            {onlyStarred && !query && visibleSections.length === 0 && (sources?.length ?? 0) > 0 && (
+              <li className="px-3.5 py-2.5 text-xs text-fg-muted">
+                <p>{scopeCategory ? `Nessuna fonte da non perdere in “${scopeCategory === NO_CATEGORY ? 'Senza categoria' : scopeCategory}”.` : 'Nessuna fonte da non perdere.'} Tocca ☆ accanto a una fonte per aggiungerla.</p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {(scopeCategory || activeCategory) && (
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setScopeCategory(null); setActiveCategory(null); setActiveSource(null); setActiveSite(null); }}>Tutte le categorie</button>
+                  )}
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={toggleOnlyStarred}>Togli il filtro ★</button>
+                </div>
+              </li>
+            )}
             {query && visibleSections.length === 0 && (
               <li className="px-3.5 py-2.5 text-xs text-fg-muted">Nessuna fonte corrisponde a “{sourceQuery.trim()}”.</li>
             )}
@@ -2568,6 +2696,17 @@ export default function UpdatesPage() {
                             <span className="badge badge-soft">{g.unread}</span>
                           </button>
                         ))}
+                        {sec.rest > 0 && (
+                          <button
+                            type="button"
+                            className="text-xs text-fg-muted"
+                            style={{ border: 'none', background: 'none', font: 'inherit', cursor: 'pointer', padding: '4px 2px' }}
+                            onClick={() => selectCategory(sec.key)}
+                            title={`Apri ${sec.label}`}
+                          >
+                            Altri {sec.rest}
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -2728,6 +2867,16 @@ export default function UpdatesPage() {
                     <MonitorSmartphone size={16} aria-hidden="true" />
                   </a>
                 )}
+                <button
+                  type="button"
+                  className={`icon-btn ${current.mustRead ? 'must-read-on' : ''}`}
+                  onClick={() => void toggleMustRead(current.id)}
+                  aria-pressed={!!current.mustRead}
+                  aria-label={current.mustRead ? 'Togli da “Da non perdere”' : 'Da non perdere'}
+                  title={current.mustRead ? 'Da non perdere: clic per togliere' : 'Da non perdere: i suoi articoli in cima alla Rivista finché non li leggi'}
+                >
+                  <Star size={16} aria-hidden="true" fill={current.mustRead ? 'currentColor' : 'none'} />
+                </button>
                 <button type="button" className="icon-btn" onClick={() => setEditingSource(current)} aria-label="Modifica fonte" title="Modifica">
                   <Pencil size={16} aria-hidden="true" />
                 </button>

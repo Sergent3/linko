@@ -1,35 +1,4 @@
-import type {
-  AuthResponse,
-  Bookmark,
-  BookmarkFilters,
-  BookmarkListResponse,
-  CreateBookmarkDto,
-  UpdateBookmarkDto,
-  Folder,
-  ImportResult,
-  Tag,
-  CreateWatchSourceDto,
-  WatchItem,
-  ItemTag,
-  SearchChip,
-  WatchItemContent,
-  SimilarResponse,
-  AiStatus,
-  MagazineResponse,
-  NotificationSettings,
-  WatchItemListResponse,
-  WatchPreview,
-  WatchSource,
-  UpdateWatchSourceDto,
-  SiteCredential,
-  DomainMove,
-  DomainMoveResult,
-  CredentialVerification,
-  SaveCredentialDto,
-  ExtensionStatus,
-  FetchedPage,
-  SessionInfo,
-} from '@/types/api';
+import type { AuthResponse, Bookmark, BookmarkFilters, BookmarkListResponse, CreateBookmarkDto, UpdateBookmarkDto, Folder, ImportResult, Tag, CreateWatchSourceDto, WatchItem, ItemTag, SearchChip, WatchItemContent, SimilarResponse, AiStatus, MagazineResponse, NotificationSettings, WatchItemListResponse, WatchPreview, WatchSource, UpdateWatchSourceDto, SiteCredential, DomainMove, DomainMoveResult, CredentialVerification, SaveCredentialDto, ExtensionStatus, FetchedPage, SessionInfo, ProCon } from '@/types/api';
 
 const BASE = '/api/v1';
 
@@ -442,6 +411,10 @@ export const watchApi = {
   reorderSources: (ids: string[]) =>
     request<WatchSource[]>('/watch/sources/order', { method: 'PUT', body: JSON.stringify({ ids }) }),
 
+  /** Ordine delle categorie (nomi, dal primo): riordina le fonti, vale per Rivista, Panoramica e Lista. */
+  reorderCategories: (names: string[]) =>
+    request<{ categories: string[] }>('/watch/categories/order', { method: 'PUT', body: JSON.stringify({ names }) }),
+
   /** Rinomina una categoria su tutte le sue fonti; con to = null la toglie. */
   renameCategory: (from: string, to: string | null) =>
     request<{ updated: number }>('/watch/categories/rename', { method: 'POST', body: JSON.stringify({ from, to }) }),
@@ -449,6 +422,10 @@ export const watchApi = {
   /** Elimina una categoria con tutte le sue fonti e aggiornamenti (irreversibile). */
   deleteCategory: (name: string) =>
     request<{ deletedSources: number }>('/watch/categories/delete', { method: 'POST', body: JSON.stringify({ name }) }),
+
+  /** Quante schede mostra la categoria in «Tutti» (null = predefinito). */
+  setCategoryAllLimit: (name: string, limit: number | null) =>
+    request<{ name: string; allLimit: number | null }>('/watch/categories/all-limit', { method: 'PUT', body: JSON.stringify({ name, limit }) }),
 
   /** Esclude (o riammette) una categoria dalla vista "Tutti". */
   setCategoryHidden: (name: string, hidden: boolean) =>
@@ -478,7 +455,7 @@ export const watchApi = {
   /** Controlla subito tutte le fonti attive. */
   syncAll: () => request<{ server: number; browser: number }>('/watch/sync', { method: 'POST' }),
 
-  items: (filters: { page?: number; limit?: number; sourceId?: string; domain?: string; category?: string; unread?: boolean; q?: string; qAlt?: string; expand?: boolean; tagId?: string } = {}) => {
+  items: (filters: { page?: number; limit?: number; sourceId?: string; domain?: string; category?: string; unread?: boolean; q?: string; qAlt?: string; expand?: boolean; tagId?: string; mustRead?: boolean } = {}) => {
     const params = new URLSearchParams();
     Object.entries(filters).forEach(([k, v]) => {
       if (v !== undefined && v !== null) params.set(k, String(v));
@@ -525,7 +502,140 @@ export const watchApi = {
     return { blob, total: Number.isFinite(total) && total > 0 ? total : page };
   },
 
-  magazine: (opts: { days?: number; limit?: number; perSource?: number; category?: string; order?: 'rare' | 'busy' | 'recent'; q?: string; qAlt?: string; tagId?: string } = {}) => {
+  /**
+   * Scarica il PDF sul dispositivo. Chiede un permesso breve, poi lo apre in un iframe
+   * nascosto: il browser salva il file (su Android il link diretto ad arXiv lo apre soltanto).
+   * `onLateError` arriva se il file, dopo, non si riesce a prendere.
+   */
+  downloadItemPdf: async (id: string, onLateError?: (message: string) => void) => {
+    const { url } = await request<{ url: string }>(`/watch/items/${id}/pdf/link`);
+    if (!url.startsWith('/api/v1/watch/items/') || url.includes('://')) {
+      throw new Error('Collegamento di scarico non valido');
+    }
+    document.getElementById('pdf-download-frame')?.remove();
+    const frame = document.createElement('iframe');
+    frame.id = 'pdf-download-frame';
+    frame.hidden = true;
+    frame.title = 'Scarico PDF';
+    frame.setAttribute('aria-hidden', 'true');
+    frame.style.display = 'none';
+    frame.onload = () => {
+      if (!frame.src.includes('/pdf/file')) return;
+      let text = '';
+      try { text = frame.contentDocument?.body?.innerText?.trim() ?? ''; } catch { return; }
+      if (!text.startsWith('{')) return;
+      try {
+        const body = JSON.parse(text) as { error?: string };
+        if (body.error) onLateError?.(body.error);
+      } catch { /* non è un errore del server */ }
+    };
+    document.body.appendChild(frame);
+    const sep = url.includes('?') ? '&' : '?';
+    frame.src = `${url}${sep}r=${Date.now()}`;
+  },
+
+  papers: (days: number, category?: string, source?: string, q?: string, qAlt?: string) => {
+    const params = new URLSearchParams({ days: String(days) });
+    if (category) params.set('category', category);
+    if (source) params.set('source', source);
+    if (q) params.set('q', q);
+    if (qAlt) params.set('qAlt', qAlt);
+    return request<{
+      days: number;
+      capped: boolean;
+      taste: { authors: number; topics: number };
+      categories: { category: string | null; count: number }[];
+      sources: { id: string; name: string; category: string | null; count: number }[];
+      data: {
+        id: string; url: string; title: string; titleIt: string | null; listedAt: string;
+        isRead: boolean; savedBookmarkId: string | null;
+        source: { id: string; name: string };
+        category: string | null;
+        paper: { source: string; id?: string; authors: string[]; categories: string[]; abstract: string; pdfUrl?: string };
+        boost: 'both' | 'author' | 'topic' | null;
+      }[];
+      /** Fonti "da non perdere" (stella). */
+      mustReadSources?: string[];
+    }>(`/watch/papers?${params}`);
+  },
+
+  /** Paper per categoria, come la Rivista: non letti, uno per id arXiv, prima quelli "Per te". */
+  paperSections: (days: number, category?: string) => {
+    const params = new URLSearchParams({ days: String(days) });
+    if (category) params.set('category', category);
+    return request<{
+      days: number;
+      profile: number;
+      topics: { category: string | null; total: number; hiddenFromAll: boolean; allLimit: number | null }[];
+      sources: { id: string; name: string; category: string | null; count: number }[];
+      sections: {
+        category: string | null;
+        total: number;
+        picks: number;
+        items: {
+          id: string;
+          url: string;
+          title: string;
+          titleIt: string | null;
+          listedAt: string;
+          isRead: boolean;
+          savedBookmarkId: string | null;
+          source: { id: string; name: string };
+          category: string | null;
+          paper: { source: string; id?: string; authors: string[]; categories: string[]; abstract: string; pdfUrl?: string };
+          score: number;
+          terms: string[];
+          refs: { source: string; url: string }[];
+          lists: string[];
+          memberIds: string[];
+        }[];
+      }[];
+      /** Fonti "da non perdere" (stella). */
+      mustReadSources?: string[];
+    }>(`/watch/papers/sections?${params}`);
+  },
+
+  /** Paper "Per te": i più vicini ai tuoi interessi o segnalati da altre fonti. */
+  paperPicks: (days: number) =>
+    request<{
+      profile: number;
+      data: {
+        id: string;
+        url: string;
+        title: string;
+        titleIt: string | null;
+        listedAt: string;
+        isRead: boolean;
+        savedBookmarkId: string | null;
+        source: { id: string; name: string };
+        paper: { source: string; id?: string; authors: string[]; categories: string[]; abstract: string; pdfUrl?: string };
+        boost: 'both' | 'author' | 'topic' | null;
+        score: number;
+        terms: string[];
+        refs: { source: string; url: string }[];
+      }[];
+    }>(`/watch/papers/picks?days=${days}`),
+
+  /** Un aggiornamento per id (anteprima aperta dall'indirizzo o da un'altra testata). */
+  getItem: (id: string) => request<WatchItem>(`/watch/items/${id}`),
+  /** Cerca simili sul web: siti da seguire suggeriti da DeepSeek. */
+  webSites: (id: string) =>
+    request<{ category: string | null; data: { name: string; url: string; why: string; site: string; known: 'source' | 'bookmark' | null }[] }>(`/watch/items/${id}/web-sites`),
+  /** Cerca simili sul web: articoli recenti (SearXNG). */
+  webArticles: (id: string) =>
+    request<{ query: string; judged: boolean; data: { url: string; title: string; titleIt: string | null; snippet: string; site: string; publishedAt: string | null; relation: 'fatto' | 'tema' | null; known: 'source' | 'bookmark' | null }[] }>(`/watch/items/${id}/web-articles`),
+  /** Il sito risponde? Ha un feed? */
+  webCheck: (url: string) =>
+    request<{ ok: boolean; feedUrl: string | null; finalUrl: string | null; latest: { title: string; titleIt: string | null; url: string; publishedAt: string | null }[] }>(`/watch/web/check?url=${encodeURIComponent(url)}`),
+  /** Segui un sito trovato: preferiti (cartella della categoria) + fonte degli aggiornamenti. */
+  webFollow: (body: { itemId: string; url: string; name?: string; pageTitle?: string; feedUrl?: string }) =>
+    request<{ source: { id: string; name: string }; created: boolean; bookmarkId: string; folder: string | null }>('/watch/web/follow', { method: 'POST', body: JSON.stringify(body) }),
+
+  /** Segna letti (o non letti) più elementi insieme. */
+  readMany: (ids: string[], isRead = true) =>
+    request<{ updated: number }>('/watch/items/read-many', { method: 'POST', body: JSON.stringify({ ids, isRead }) }),
+
+  magazine: (opts: { days?: number; limit?: number; perSource?: number; category?: string; order?: 'rare' | 'busy' | 'recent' | 'stories'; q?: string; qAlt?: string; tagId?: string; mustRead?: boolean } = {}) => {
     const params = new URLSearchParams();
     Object.entries(opts).forEach(([k, v]) => { if (v !== undefined) params.set(k, String(v)); });
     const qs = params.toString();
@@ -545,6 +655,13 @@ export const watchApi = {
   /** Riassunto a punti (DeepSeek), salvato dopo la prima volta. */
   itemSummary: (id: string, html?: string, force = false) =>
     request<{ bullets: string[]; conclusion: string; cached: boolean }>(`/watch/items/${id}/summary`, { method: 'POST', body: JSON.stringify({ html, force }) }),
+
+  /** Pro e contro dell'articolo (DeepSeek, poi in memoria). */
+  itemProCon: (id: string, html?: string, force = false) =>
+    request<ProCon>(`/watch/items/${id}/procon`, { method: 'POST', body: JSON.stringify({ html, force }) }),
+  /** Articoli sul web con la posizione opposta (dopo itemProCon). */
+  itemProConWeb: (id: string) =>
+    request<{ query: string; judged: boolean; data: { url: string; title: string; titleIt: string | null; snippet: string; site: string; publishedAt: string | null; stance: 'contro' | 'critica' | null }[] }>(`/watch/items/${id}/procon/web`),
 
   itemBrief: (id: string, html?: string, force?: boolean) =>
     request<{ brief: string; cached: boolean }>(`/watch/items/${id}/brief`, { method: 'POST', body: JSON.stringify({ html, force }) }),

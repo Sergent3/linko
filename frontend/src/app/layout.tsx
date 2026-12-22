@@ -1,11 +1,13 @@
 import type { Metadata, Viewport } from 'next';
-import { Inter } from 'next/font/google';
+import { Inter, Fraunces } from 'next/font/google';
 import { AuthProvider } from '@/contexts/AuthContext';
 import { UIProvider } from '@/components/ui/UIProvider';
 import { THEME_INIT } from '@/lib/theme';
 import './globals.css';
 
 const inter = Inter({ subsets: ['latin'], variable: '--font-inter', display: 'swap' });
+// Serif editoriale per i titoli della Rivista e del reader
+const fraunces = Fraunces({ subsets: ['latin'], weight: ['500', '600'], variable: '--font-display', display: 'swap' });
 
 export const metadata: Metadata = {
   title: 'Linko – Bookmarks',
@@ -24,7 +26,7 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="it" className={inter.variable} suppressHydrationWarning>
+    <html lang="it" className={`${inter.variable} ${fraunces.variable}`} suppressHydrationWarning>
       <head>
         {/* Tema prima del primo paint: evita il lampo scuro in tema chiaro */}
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT }} />
