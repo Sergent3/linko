@@ -138,3 +138,17 @@ describe('scoperta feed', () => {
     ]);
   });
 });
+
+describe('post senza titolo (Mastodon, Bluesky)', () => {
+  it('usa l\'inizio del testo come titolo', async () => {
+    const { parseFeed, postTitle } = await import('./feed');
+    const xml = `<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>
+      <item><guid>https://m.social/@a/1</guid><link>https://m.social/@a/1</link><pubDate>Mon, 07 Dec 2026 20:32:51 +0000</pubDate>
+      <description>&lt;p&gt;The operator of South African ports declares force majeure&lt;/p&gt;&lt;p&gt;more&lt;/p&gt;</description></item>
+    </channel></rss>`;
+    const feed = parseFeed(xml, 'https://m.social/@a.rss');
+    expect(feed?.items[0].title).toBe('The operator of South African ports declares force majeure more');
+    expect(postTitle('<p>RE: <a href="x">https://x/y</a></p><p>Ciao</p>')).toBe('Ciao');
+    expect(postTitle(`<p>${'parola '.repeat(40)}</p>`).endsWith('…')).toBe(true);
+  });
+});

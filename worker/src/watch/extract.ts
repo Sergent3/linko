@@ -12,6 +12,8 @@ export interface ExtractedItem {
   title: string;
   url: string;
   publishedAt?: string; // ISO, se la pagina espone <time datetime>
+  /** Prima immagine utile del post, già assoluta http(s). */
+  image?: string;
 }
 
 export interface SuggestedArea {

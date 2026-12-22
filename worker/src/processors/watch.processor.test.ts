@@ -61,3 +61,26 @@ describe('shortError', () => {
     expect(shortError(new Error('a'.repeat(900)))).toHaveLength(500);
   });
 });
+
+describe('withDeadline', () => {
+  it('lascia passare un controllo veloce', async () => {
+    const { withDeadline } = await import('./watch.processor');
+    await expect(withDeadline(Promise.resolve(7), 50)).resolves.toBe(7);
+  });
+  it('interrompe un controllo appeso', async () => {
+    const { withDeadline, CheckTimeout } = await import('./watch.processor');
+    await expect(withDeadline(new Promise(() => undefined), 20)).rejects.toBeInstanceOf(CheckTimeout);
+  });
+  it('non nasconde gli errori veri', async () => {
+    const { withDeadline } = await import('./watch.processor');
+    await expect(withDeadline(Promise.reject(new Error('404')), 50)).rejects.toThrow('404');
+  });
+});
+
+describe('partitionWhere', () => {
+  it('la corsia principale include le fonti senza categoria', async () => {
+    const { partitionWhere } = await import('./watch.processor');
+    expect(partitionWhere('main', 'Adulti')).toEqual({ OR: [{ category: null }, { category: { not: 'Adulti' } }] });
+    expect(partitionWhere('adult', 'Adulti')).toEqual({ category: 'Adulti' });
+  });
+});

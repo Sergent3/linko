@@ -6,6 +6,7 @@
  * Ogni post è un elemento con chiave stabile (il suo permalink "post-<id>").
  */
 import * as cheerio from 'cheerio';
+import { firstUsefulImage } from './content';
 import type { ExtractedItem } from './extract';
 
 const THREAD_RE = /^(https?:\/\/[^?#]+?\/threads\/(?:[^/?#]*\.)?\d+)(?:[/?#]|$)/i;
@@ -45,6 +46,7 @@ export function parseThread(html: string, pageUrl: string): ThreadPage | null {
     const $body = $el.find('.message-body .bbWrapper').first().clone();
     $body.find('blockquote, script, style, .bbCodeSpoiler-button').remove();
     const text = clean($body.text());
+    const image = firstUsefulImage($, $body, pageUrl);
     const media = $el.find('.message-body img, .message-body video, .message-body iframe, .message-body a.link--external').length;
     const snippet = text
       ? text.length > SNIPPET_CHARS ? `${text.slice(0, SNIPPET_CHARS)}…` : text
@@ -53,6 +55,7 @@ export function parseThread(html: string, pageUrl: string): ThreadPage | null {
     posts.push({
       url: `${base}/post-${id}`,
       title: `${author}: ${snippet}`,
+      ...(image && { image }),
       ...(time && !Number.isNaN(Date.parse(time)) && { publishedAt: new Date(time).toISOString() }),
     });
   });

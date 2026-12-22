@@ -172,16 +172,53 @@ function rememberedBrowser(host: string): boolean {
 type Route = 'direct' | 'proxy' | 'tor';
 const ROUTE_NAMES: Record<Route, string> = { direct: 'diretta', proxy: 'proxy residenziale', tor: 'Tor' };
 
-function getVia(url: URL, headers: Record<string, string>, via: Route) {
+const COVER_BYTES = 96 * 1024;
+
+function bodyBuffer(data: ArrayBuffer | Buffer | undefined): Buffer {
+  if (!data) return Buffer.alloc(0);
+  if (Buffer.isBuffer(data)) return data;
+  return Buffer.from(new Uint8Array(data));
+}
+
+function getVia(url: URL, headers: Record<string, string>, via: Route, prefixBytes?: number) {
   const agent = via === 'proxy' ? proxyAgent() : via === 'tor' ? torAgent() : undefined;
-  return axios.get<ArrayBuffer>(url.toString(), {
+  const timeout = via === 'tor' ? Math.max(config.SCRAPING_TIMEOUT_MS, TOR_TIMEOUT_MS) : config.SCRAPING_TIMEOUT_MS;
+  const base = {
     headers,
-    timeout: via === 'tor' ? Math.max(config.SCRAPING_TIMEOUT_MS, TOR_TIMEOUT_MS) : config.SCRAPING_TIMEOUT_MS,
+    timeout,
     maxRedirects: 0,
     maxContentLength: MAX_BYTES,
-    responseType: 'arraybuffer',
     validateStatus: () => true,
     ...(agent && { httpAgent: agent, httpsAgent: agent, proxy: false as const }),
+  };
+  if (!prefixBytes) {
+    return axios.get<ArrayBuffer>(url.toString(), { ...base, responseType: 'arraybuffer' as const });
+  }
+  // La copertina sta nel <head>: non serve il resto della pagina
+  return axios.get(url.toString(), { ...base, responseType: 'stream' as const }).then(async (res) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const stream = res.data as NodeJS.ReadableStream & { destroy: () => void };
+    await new Promise<void>((resolve, reject) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      const fail = (err: Error) => { if (!done) { done = true; reject(err); } };
+      stream.on('data', (chunk: Buffer | string) => {
+        if (done || size >= prefixBytes) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const room = prefixBytes - size;
+        const slice = buf.length > room ? buf.subarray(0, room) : buf;
+        chunks.push(slice);
+        size += slice.length;
+        if (size >= prefixBytes) {
+          stream.destroy();
+          finish();
+        }
+      });
+      stream.on('end', finish);
+      stream.on('error', (err: Error) => { if (size > 0) finish(); else fail(err); });
+    });
+    return { status: res.status, headers: res.headers, data: Buffer.concat(chunks) };
   });
 }
 
@@ -190,9 +227,9 @@ function getVia(url: URL, headers: Record<string, string>, via: Route) {
  * blocca il VPS; un dominio passato da un'uscita di riserva riparte da quella.
  * Proxy e Tor solo su https (o senza cookie): in chiaro leggerebbero la sessione.
  */
-async function getWithFallback(url: URL, headers: Record<string, string>, withCookie: boolean) {
+async function getWithFallback(url: URL, headers: Record<string, string>, withCookie: boolean, prefixBytes?: number) {
   // .onion: solo Tor, cifrato da un capo all'altro anche in http (nessuna uscita in chiaro)
-  if (isOnion(url.hostname)) return getVia(url, headers, 'tor');
+  if (isOnion(url.hostname)) return getVia(url, headers, 'tor', prefixBytes);
   const relayOk = url.protocol === 'https:' || !withCookie;
   const routes: Route[] = ['direct'];
   if (relayOk && proxyAvailable()) routes.push('proxy');
@@ -203,7 +240,7 @@ async function getWithFallback(url: URL, headers: Record<string, string>, withCo
     : relayOk && rememberedTor(url.hostname) ? 'tor' : 'direct';
   const order = [preferred, ...routes.filter((r) => r !== preferred)];
 
-  const get = (via: Route) => getVia(url, headers, via);
+  const get = (via: Route) => getVia(url, headers, via, prefixBytes);
 
   // Prima risposta "bloccata" ricevuta: se nessuna uscita passa, è quella che si restituisce
   // (la pagina di verifica della diretta serve a decidere se aprire il browser)
@@ -292,7 +329,7 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
       current = new URL(res.headers.location, url).toString();
       continue;
     }
-    const html = decodeBody(Buffer.from(res.data ?? new ArrayBuffer(0)), String(res.headers['content-type'] ?? ''));
+    const html = decodeBody(bodyBuffer(res.data as ArrayBuffer | Buffer | undefined), String(res.headers['content-type'] ?? ''));
     if (res.status >= 400 && !onion) {
       const { browserAvailable, fetchWithBrowser, isChallenge } = await import('./browser');
       if (browserAvailable() && isChallenge(res.status, res.headers as Record<string, unknown>, html)) {
@@ -301,6 +338,51 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
       }
     }
     return { url: url.toString(), status: res.status, html, authId: auth?.id };
+  }
+  throw new Error(`Troppi redirect (>${MAX_REDIRECTS})`);
+}
+
+/**
+ * Come fetchPage, ma si ferma ai primi 96 KB: abbastanza per l'og:image e molto meno
+ * da scaricare. truncated = il body continuava. I siti già passati dal browser restano
+ * sulla pagina intera, perché il prefisso non supera la verifica anti-bot.
+ */
+export async function fetchCover(rawUrl: string, auths: SiteAuth[] = []): Promise<FetchedPage & { truncated: boolean }> {
+  if (!isOnion(new URL(rawUrl).hostname) && rememberedBrowser(new URL(rawUrl).hostname)) {
+    const page = await fetchPage(rawUrl, auths);
+    return { ...page, truncated: false };
+  }
+  const jars = new Map<string, Map<string, string>>();
+  let current = rawUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const url = await assertPublicUrl(current, { allowOnion: true });
+    const auth = authFor(url.hostname, auths);
+    let jar: Map<string, string> | undefined;
+    if (auth) {
+      jar = jars.get(auth.id) ?? parseCookieHeader(auth.cookie);
+      jars.set(auth.id, jar);
+    }
+    const headers: Record<string, string> = { ...SCRAPING_HEADERS };
+    if (auth && jar) {
+      headers.Cookie = [...jar].map(([n, v]) => `${n}=${v}`).join('; ');
+      if (auth.userAgent) headers['User-Agent'] = auth.userAgent;
+    }
+    const res = await getWithFallback(url, headers, !!auth, COVER_BYTES);
+    const setCookie = res.headers['set-cookie'];
+    if (jar && Array.isArray(setCookie)) {
+      for (const c of setCookie) {
+        const first = c.split(';')[0];
+        const i = first.indexOf('=');
+        if (i > 0) jar.set(first.slice(0, i).trim(), first.slice(i + 1).trim());
+      }
+    }
+    if (res.status >= 300 && res.status < 400 && res.headers.location) {
+      current = new URL(res.headers.location, url).toString();
+      continue;
+    }
+    const body = bodyBuffer(res.data as ArrayBuffer | Buffer | undefined);
+    const html = decodeBody(body, String(res.headers['content-type'] ?? ''));
+    return { url: url.toString(), status: res.status, html, authId: auth?.id, truncated: body.length >= COVER_BYTES };
   }
   throw new Error(`Troppi redirect (>${MAX_REDIRECTS})`);
 }

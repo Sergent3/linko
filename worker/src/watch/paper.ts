@@ -65,6 +65,13 @@ function biorxivPdf(url: string, host: 'biorxiv.org' | 'medrxiv.org'): { id?: st
   return { id, pdfUrl: `https://www.${host}/content/${id}.full.pdf` };
 }
 
+function halPdf(url: string): { id?: string; pdfUrl?: string } {
+  const m = url.match(/\/([a-z][a-z0-9]*-\d{5,})(v\d+)?(?:[/?#]|$)/i);
+  if (!m) return {};
+  const id = `${m[1]}${m[2] ?? ''}`.toLowerCase();
+  return { id, pdfUrl: `https://hal.science/${id}/document` };
+}
+
 function openreviewId(url: string): string | undefined {
   try { return new URL(url).searchParams.get('id') ?? undefined; } catch { return undefined; }
 }
@@ -128,7 +135,14 @@ export function paperOf(input: PaperInput): Paper | null {
   }
 
   if (host === 'hal.science' || host.endsWith('.archives-ouvertes.fr')) {
-    return finish('hal', { authors, categories: tags, abstract: described.abstract, pdfUrl: pdf });
+    const derived = halPdf(url);
+    return finish('hal', {
+      ...(derived.id ? { id: derived.id } : {}),
+      authors,
+      categories: tags,
+      abstract: described.abstract,
+      pdfUrl: pdf ?? derived.pdfUrl,
+    });
   }
 
   if (!pdf) return null;

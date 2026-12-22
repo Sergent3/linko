@@ -32,6 +32,31 @@ describe('paperOf', () => {
     expect(paper?.pdfUrl).toBe('https://arxiv.org/pdf/2611.34942v1');
   });
 
+  it('costruisce il PDF di HAL dall\'indirizzo della scheda', () => {
+    const paper = paperOf({
+      url: 'https://hal.science/hal-05880623v3',
+      authors: ['Benjamin Icard'],
+      description: ABSTRACT,
+    });
+    expect(paper).toMatchObject({
+      source: 'hal',
+      id: 'hal-05880623v3',
+      pdfUrl: 'https://hal.science/hal-05880623v3/document',
+    });
+  });
+
+  it('costruisce il PDF di una tesi HAL', () => {
+    const paper = paperOf({
+      url: 'https://hal.science/tel-05532625v2',
+      description: ABSTRACT,
+    });
+    expect(paper).toMatchObject({
+      source: 'hal',
+      id: 'tel-05532625v2',
+      pdfUrl: 'https://hal.science/tel-05532625v2/document',
+    });
+  });
+
   it('costruisce il PDF di bioRxiv dall\'indirizzo dell\'abstract', () => {
     const paper = paperOf({
       url: 'https://www.biorxiv.org/content/10.1101/2024.01.01.123456v1',

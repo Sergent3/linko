@@ -44,6 +44,15 @@ describe('parseThread', () => {
     const t = parseThread(PAGE, 'https://simpcity.cr/threads/x.1/')!;
     expect(t.posts[1].title).toBe('luigi: 2 contenuti multimediali o link');
   });
+  it('salva la prima immagine vera, anche relativa o in data-src, e salta le emoticon', () => {
+    const html = `<html><body><h1 class="p-title-value">T</h1>
+      ${post(7, 'anna', '<img class="smilie" src="/smilies/smile.png"><img src="data:image/gif;base64,R0" data-src="/data/attachments/0/9.jpg">')}
+      ${post(8, 'bea', '<img width="16" height="16" src="https://cdn.example/dot.gif"><blockquote><img src="https://cdn.example/quoted.jpg"></blockquote>solo testo')}
+    </body></html>`;
+    const t = parseThread(html, 'https://forum.example/threads/t.7/page-2')!;
+    expect(t.posts[0].image).toBe('https://forum.example/data/attachments/0/9.jpg');
+    expect(t.posts[1].image).toBeUndefined();
+  });
   it('null se la pagina non ha post (es. login richiesto) o non è un thread', () => {
     expect(parseThread('<html><body>Devi accedere</body></html>', 'https://simpcity.cr/threads/x.1/')).toBeNull();
     expect(parseThread(PAGE, 'https://simpcity.cr/')).toBeNull();

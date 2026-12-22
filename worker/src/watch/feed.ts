@@ -60,6 +60,18 @@ function decodeHtml(s: string): string {
   return clean(cheerio.load(`<p>${s}</p>`)('p').text());
 }
 
+/**
+ * Titolo per i post senza titolo (Mastodon, Bluesky): l'inizio del testo, fino a ~140 caratteri
+ * a fine parola. Il "RE: <link>" delle citazioni non conta.
+ */
+export function postTitle(html: string): string {
+  const $ = cheerio.load(`<div>${html.replace(/<br\s*\/?>|<\/p>/gi, ' ')}</div>`);
+  const text = clean($('div').first().text()).replace(/^RE:\s*\S+\s*/i, '');
+  if (text.length <= 140) return text;
+  const cut = text.slice(0, 140);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), 80))}…`;
+}
+
 const IMG_EXT = /\.(jpe?g|png|webp|gif|avif)(?:[?#]|$)/i;
 
 /** Decodifica le entità ampersand (&amp;, &#38;, &#038;, &#x26;) comuni negli URL presi da content:encoded. */
@@ -141,15 +153,15 @@ export function parseFeed(xml: string, baseUrl: string): ParsedFeed | null {
       tags = $e.children('category').map((_, c) => clean($(c).text())).get();
     }
 
-    const title = decodeHtml($e.children('title').first().text());
+    const rawBody = $e.children('summary').first().text()
+      || $e.children('description').first().text()
+      || $e.children('content').first().text();
+    // Mastodon e Bluesky: post senza titolo, si usa l'inizio del testo
+    const title = decodeHtml($e.children('title').first().text()).replace(/^\[[a-z]+-\d+\]\s*/i, '') || postTitle(rawBody);
     if (!url || !title || seen.has(key)) return;
     seen.add(key);
     const image = entryImage($, el, url);
-    const description = decodeHtml(
-      $e.children('summary').first().text()
-      || $e.children('description').first().text()
-      || $e.children('content').first().text(),
-    );
+    const description = decodeHtml(rawBody);
     const authors = $e.children('author').map((_, a) => decodeHtml($(a).children('name').text() || $(a).text())).get();
     const creator = decodeHtml($e.children('dc\\:creator').first().text());
     if (creator && !/announce/i.test(creator)) authors.push(creator);

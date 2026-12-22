@@ -21,7 +21,7 @@ import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { Job, Queue } from 'bullmq';
 import { prisma } from '../lib/prisma';
-import { fetchPage, httpErrorMessage, type FetchedPage, type SiteAuth } from '../watch/http';
+import { fetchCover, fetchPage, httpErrorMessage, type FetchedPage, type SiteAuth } from '../watch/http';
 import { assessAuth, AuthExpiredError, expiredAuthFor, expiredMessage, loadAuths, type AuthOutcome } from '../watch/credentials';
 import { extractItems, stableKeyUrl, suggestAreas, type ExtractedItem, type SuggestedArea } from '../watch/extract';
 import { applyFilter, parseFilter } from '../watch/filter';
@@ -46,11 +46,11 @@ export const WATCH_QUEUE = 'linko-watch';
 export const WATCH_ADULT_QUEUE = 'linko-watch-adult';
 
 /** Filtro Prisma per la partizione: solo la sezione adulti, oppure tutto tranne quella. */
-function partitionWhere(partition: 'main' | 'adult') {
+export function partitionWhere(partition: 'main' | 'adult', adult: string = config.ADULT_CATEGORY) {
   return partition === 'adult'
-    ? { category: config.ADULT_CATEGORY }
-    // `not` include anche le fonti senza categoria (category IS NULL)
-    : { category: { not: config.ADULT_CATEGORY } };
+    ? { category: adult }
+    // In SQL `category <> X` scarta le righe con category NULL: le fonti senza categoria vanno incluse a parte
+    : { OR: [{ category: null }, { category: { not: adult } }] };
 }
 
 /**
@@ -85,9 +85,36 @@ const TICK_BATCH = 100;
 const MIN_INTERVAL = 10;
 const MAX_FAILS = 5;
 const CHECK_RETENTION_DAYS = 30;
+// I non letti più vecchi di una settimana diventano letti.
+const UNREAD_RETENTION_DAYS = 7;
 // Dominio al completo: la fonte riprova tra 2-4 minuti, in momenti diversi
 const DOMAIN_BUSY_MIN_MS = 2 * 60_000;
 const DOMAIN_BUSY_SPREAD_MS = 2 * 60_000;
+// Tempo massimo per il controllo di una fonte: oltre, il posto nella coda si libera
+// (un controllo rimasto appeso aveva bloccato per giorni tutta la coda principale)
+export const CHECK_DEADLINE_MS = 3 * 60_000;
+
+export class CheckTimeout extends Error {}
+
+/** Rifiuta se work non finisce entro ms (work continua in sottofondo, ma il job si chiude). */
+export function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new CheckTimeout(`Controllo interrotto dopo ${Math.round(ms / 1000)} s: il sito non ha risposto in tempo`)), ms);
+  });
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+}
+
+/** Controllo scaduto: errore sulla fonte e prossimo tentativo al suo intervallo normale. */
+async function markTimedOut(sourceId: string, message: string): Promise<void> {
+  const src = await prisma.watchSource.findUnique({ where: { id: sourceId }, select: { currentIntervalMinutes: true } });
+  const minutes = Math.max(15, src?.currentIntervalMinutes ?? 60);
+  await prisma.watchSource.update({
+    where: { id: sourceId },
+    data: { status: 'ERROR', lastError: message, lastCheckedAt: new Date(), nextCheckAt: new Date(Date.now() + minutes * 60_000) },
+  }).catch(() => undefined);
+  console.warn(`[watch] ${sourceId}: ${message}`);
+}
 
 export type WatchJobData =
   | { type: 'tick'; partition?: 'main' | 'adult' }
@@ -95,6 +122,7 @@ export type WatchJobData =
   | { type: 'preview'; url: string; selector?: string; userId?: string; page?: FetchedPage }
   | { type: 'verify'; userId: string; credentialId: string; url: string }
   | { type: 'content'; userId: string; url: string }
+  | { type: 'cover'; userId: string; url: string }
   | { type: 'telegram'; action: 'verify'; token: string }
   | { type: 'telegram'; action: 'link' | 'test'; userId: string }
   | { type: 'push'; userId: string; payload: Record<string, string> }
@@ -141,7 +169,7 @@ interface Candidate {
   title: string;
   publishedAt?: string;
   tags: string[];
-  /** Copertina dal feed, assoluta (vedi feed.ts). Solo per le fonti a feed. */
+  /** Copertina assoluta: dal feed, oppure dal primo allegato di un post. */
   image?: string;
   /** Scheda paper, se il feed portava abstract e (quando serve) il PDF. */
   paper?: Paper;
@@ -263,6 +291,15 @@ export async function syncAdultNow(queue: Queue): Promise<{ server: number; exte
  * e si accumulerebbero a ogni tick. Le pagine dell'estensione non toccano il sito dal server.
  */
 async function limitedCheck(job: Job<WatchJobData>, sourceId: string, provided?: FetchedPage): Promise<void> {
+  try {
+    await withDeadline(domainCheck(job, sourceId, provided), CHECK_DEADLINE_MS);
+  } catch (err) {
+    if (err instanceof CheckTimeout) return markTimedOut(sourceId, err.message);
+    throw err;
+  }
+}
+
+async function domainCheck(job: Job<WatchJobData>, sourceId: string, provided?: FetchedPage): Promise<void> {
   if (provided) return check(sourceId, provided);
   const source = await prisma.watchSource.findUnique({ where: { id: sourceId }, select: { url: true } });
   const host = source ? hostOf(source.url) : null;
@@ -648,6 +685,40 @@ async function content(url: string, userId: string): Promise<ItemContent> {
   return extractContent(page.html, page.url, url);
 }
 
+/** og:image (o twitter:image) nei meta, senza parsare tutto l'articolo. */
+function ogImage(html: string): string | undefined {
+  const tags = html.match(/<meta\b[^>]*>/gi) ?? [];
+  for (const key of ['og:image', 'og:image:url', 'twitter:image', 'twitter:image:src']) {
+    for (const tag of tags) {
+      if (!new RegExp(`(?:property|name)\\s*=\\s*["']${key}["']`, 'i').test(tag)) continue;
+      const content = tag.match(/content\s*=\s*["']([^"']+)["']/i)?.[1];
+      if (content) return content;
+    }
+  }
+  return undefined;
+}
+
+/** Copertina: per un articolo i meta in testa; per un post l'allegato nel corpo. */
+async function cover(url: string, userId: string): Promise<{ url: string; image?: string }> {
+  const auths = await loadAuths(userId);
+  const page = await fetchCover(url, auths);
+  // Un post ha spesso l'og:image del logo del forum. La copertina è l'allegato nel corpo;
+  // se il prefisso della pagina non lo contiene, si scarica la pagina intera.
+  const post = /\/post-\d+(?:[/?#]|$)/.test(url);
+  if (!post) {
+    const quick = page.status < 400 ? ogImage(page.html) : undefined;
+    if (quick) return { url: page.url, image: quick };
+  }
+  // Pagina corta e leggibile: l'immagine, se c'è, è nel corpo. Altrimenti si scarica tutta
+  // (anche il browser di riserva, se il prefisso è stato bloccato).
+  if (page.status < 400 && !page.truncated) {
+    const image = extractContent(page.html, page.url, url).image;
+    if (image || !post) return { url: page.url, image };
+  }
+  const full = await content(url, userId);
+  return { url: full.url, image: full.image };
+}
+
 // ── Telegram (configurazione dalle impostazioni) ───────────────────────────────
 
 let tgKey: Buffer | undefined;
@@ -767,11 +838,26 @@ async function applyDomainMove(userId: string, moveId: string) {
 }
 
 async function cleanup(): Promise<void> {
-  // Gli elementi trovati restano per sempre (si eliminano solo con la fonte): si pulisce solo il registro dei controlli
+  // I controlli vecchi si cancellano. Gli elementi restano, ma i non letti oltre la
+  // finestra diventano letti: il conteggio sulle fonti e la lista non rileggono tutta la coda.
   const now = Date.now();
   await prisma.watchCheck.deleteMany({
     where: { startedAt: { lt: new Date(now - CHECK_RETENTION_DAYS * 86_400_000) } },
   });
+  // A piccoli lotti: un aggiornamento di centinaia di migliaia di righe satura il disco.
+  const cutoff = new Date(now - UNREAD_RETENTION_DAYS * 86_400_000);
+  for (let batch = 0; batch < 60; batch++) {
+    const old = await prisma.watchItem.findMany({
+      where: { isRead: false, isHidden: false, listedAt: { lt: cutoff } },
+      select: { id: true },
+      take: 500,
+    });
+    if (old.length === 0) break;
+    await prisma.watchItem.updateMany({
+      where: { id: { in: old.map((row) => row.id) } },
+      data: { isRead: true },
+    });
+  }
 }
 
 // ── entry point ───────────────────────────────────────────────────────────────
@@ -789,6 +875,8 @@ export function createWatchProcessor(queue: Queue) {
         return verify(job.data.userId, job.data.credentialId, job.data.url);
       case 'content':
         return content(job.data.url, job.data.userId);
+      case 'cover':
+        return cover(job.data.url, job.data.userId);
       case 'telegram':
         return telegramJob(job.data);
       case 'push':
