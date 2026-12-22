@@ -69,6 +69,8 @@ export const updateSourceSchema = z
     delivery: delivery.optional(),
     fetcher: fetcher.optional(),
     isActive: z.boolean().optional(),
+    // Da non perdere: i non letti in cima alla Rivista
+    mustRead: z.boolean().optional(),
   })
   .refine((d) => [!!d.selector, !!d.feedUrl, !!d.thread].filter(Boolean).length <= 1, {
     message: 'Indica un\'area (selector), un feed (feedUrl) oppure una discussione (thread), uno solo',
@@ -94,6 +96,11 @@ export const listItemsSchema = z.object({
   expand: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
   // Chip di ricerca: la parola del tag (come q) più gli articoli a cui il tag è stato messo a mano
   tagId: z.string().cuid().optional(),
+  // Solo le fonti "da non perdere" (stella)
+  mustRead: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
 });
 
 // "Cerca simili": gli altri aggiornamenti sullo stesso tema, ordinati per soggetti condivisi
@@ -111,12 +118,24 @@ export const magazineSchema = z.object({
   limit: z.coerce.number().int().min(1).max(2000).default(9),
   // Fonti che pubblicano meno per prime (rare) o al contrario (busy)
   // recent: la rivista intera, dalle novità più recenti; rare/busy: fonti che pubblicano meno/più per prime
-  order: z.enum(['rare', 'busy', 'recent']).default('rare'),
+  // stories: "In evidenza", lo stesso fatto da più fonti raggruppato e ordinato per importanza
+  order: z.enum(['rare', 'busy', 'recent', 'stories']).default('rare'),
   // Chip di ricerca, come nella lista
   tagId: z.string().cuid().optional(),
+  // Filtro stella: solo le fonti "da non perdere"
+  mustRead: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
   // Una sola sezione ("-" = senza categoria): con un limite alto, tutte le sue fonti
   category: categoryFilter.optional(),
   // Ricerca: al posto dei non letti, gli elementi trovati del periodo (anche già letti)
+  q: z.string().trim().max(200).optional().transform((v) => v || undefined),
+  qAlt: z.string().trim().max(300).optional().transform((v) => v || undefined),
+});
+
+export const papersSchema = z.object({
+  days: z.coerce.number().int().min(1).max(7).default(1),
+  // "-" è «senza categoria», come nella rivista
+  category: z.string().trim().min(1).max(120).optional(),
+  source: z.string().cuid().optional(),
   q: z.string().trim().max(200).optional().transform((v) => v || undefined),
   qAlt: z.string().trim().max(300).optional().transform((v) => v || undefined),
 });
@@ -188,6 +207,31 @@ export const renameCategorySchema = z.object({
 });
 
 // Esclude (o riammette) una categoria dalla vista "Tutti"
+// Ordine delle categorie (nomi, dal primo all'ultimo; "senza categoria" resta sempre in fondo)
+export const reorderCategoriesSchema = z.object({
+  names: z.array(z.string().trim().min(1).max(80)).max(500),
+});
+
+export const readManySchema = z.object({
+  ids: z.array(z.string().cuid()).min(1).max(2000),
+  isRead: z.boolean().default(true),
+});
+
+export const categoryAllLimitSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  limit: z.number().int().min(1).max(60).nullable(),
+});
+
+export const webCheckSchema = z.object({ url: z.string().url().max(2000) });
+export const webFollowSchema = z.object({
+  itemId: z.string().cuid(),
+  url: z.string().url().max(2000),
+  name: z.string().trim().max(200).optional(),
+  // Presente se si segue il sito di un articolo trovato: l'articolo va nei preferiti, sotto il sito
+  pageTitle: z.string().trim().max(500).optional(),
+  feedUrl: z.string().url().max(2000).optional(),
+});
+
 export const categoryHiddenSchema = z.object({
   name: z.string().trim().min(1).max(40),
   hidden: z.boolean(),

@@ -1,0 +1,364 @@
+import { createHash } from 'crypto';
+import { isIP } from 'net';
+import { config } from '../../config';
+import { redis } from '../../lib/redis';
+
+/**
+ * "Cerca simili sul web", a partire da un articolo:
+ *  - siti da seguire sullo stesso argomento, suggeriti da DeepSeek (veloce, dalla sua conoscenza:
+ *    niente articoli, che non conosce, solo testate e blog stabili);
+ *  - articoli recenti trovati da SearXNG (~/searxng, sulla rete docker searxng_searxng);
+ *  - feed del sito, cercato nella home per sapere se si può seguire con un clic.
+ */
+
+export interface SiteSuggestion { name: string; url: string; why: string }
+export interface WebResult { url: string; title: string; snippet: string; site: string; publishedAt: string | null }
+
+const SITES_TIMEOUT_MS = 20_000;
+const SITES_TTL_S = 14 * 24 * 3600;
+const WEB_TTL_S = 3 * 3600;
+const MAX_SITES = 8;
+// Social e piattaforme video: post e clip, non fonti da leggere o seguire
+const SOCIAL = /(^|\.)(facebook|instagram|youtube|youtu|tiktok|twitter|x|threads|dailymotion|pinterest|linkedin|vk|ok)\.(com|be|net|ru)$/i;
+
+const SITES_PROMPT = [
+  'Ricevi un articolo: titolo, eventuale traduzione, un breve testo e la categoria in cui l\'utente lo tiene.',
+  'Suggerisci fino a 8 siti che pubblicano regolarmente sullo stesso argomento specifico, da seguire con un feed: testate specializzate, blog di esperti, centri studi, siti ufficiali, riviste di settore.',
+  'Solo siti reali e attivi che conosci con certezza: se non sei sicuro di un indirizzo, non metterlo.',
+  'Niente aggregatori (Google News, Yahoo, MSN), niente social (Reddit, X, YouTube, Facebook), niente siti di sole notizie generali a meno che abbiano una sezione dedicata: in quel caso dai l\'indirizzo della sezione.',
+  'Mescola fonti in inglese e, se esistono, in italiano.',
+  'Per ognuno: name (nome del sito), url (https, home o pagina della sezione), why (perché seguirlo, al massimo 12 parole in italiano).',
+  'Rispondi solo con JSON: {"sites":[{"name":"","url":"","why":""}]}.',
+].join(' ');
+
+/** Indirizzo http(s) verso un host pubblico: niente IP privati, localhost o nomi interni di docker. */
+export function publicUrl(raw: string): URL | null {
+  let u: URL;
+  try { u = new URL(raw.trim()); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol) || u.username || u.password) return null;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host.includes('.') || host.endsWith('.local') || host.endsWith('.internal') || host === 'localhost') return null;
+  if (isIP(host)) {
+    if (isIP(host) === 6) return null;
+    const [a, b] = host.split('.').map(Number);
+    if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return null;
+  }
+  return u;
+}
+
+export function siteOf(url: string): string {
+  try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; }
+}
+
+/** Siti dalla risposta del modello; scarta quelli senza indirizzo valido e i doppioni. */
+export function parseSites(answer: string): SiteSuggestion[] {
+  let data: unknown;
+  try { data = JSON.parse(answer.replace(/^\s*```(?:json)?|```\s*$/g, '')); } catch { return []; }
+  const raw = (data as { sites?: unknown } | null)?.sites;
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: SiteSuggestion[] = [];
+  for (const r of raw as Record<string, unknown>[]) {
+    if (!r || typeof r !== 'object') continue;
+    const url = typeof r.url === 'string' ? publicUrl(r.url.startsWith('http') ? r.url : `https://${r.url}`) : null;
+    const name = typeof r.name === 'string' ? r.name.trim().slice(0, 80) : '';
+    if (!url || !name) continue;
+    const site = siteOf(url.href);
+    if (seen.has(site)) continue;
+    seen.add(site);
+    out.push({ name, url: url.href, why: typeof r.why === 'string' ? r.why.trim().slice(0, 140) : '' });
+    if (out.length >= MAX_SITES) break;
+  }
+  return out;
+}
+
+/** Siti da seguire sull'argomento dell'articolo (DeepSeek). Vuoto se il modello non risponde. */
+export async function suggestSites(input: { title: string; titleIt?: string | null; text?: string | null; category?: string | null }): Promise<SiteSuggestion[]> {
+  if (!config.DEEPSEEK_API_KEY) return [];
+  const prompt = [
+    `Titolo: ${input.title}`,
+    input.titleIt && input.titleIt !== input.title ? `Traduzione: ${input.titleIt}` : '',
+    input.text ? `Testo: ${input.text.replace(/\s+/g, ' ').slice(0, 900)}` : '',
+    input.category ? `Categoria dell'utente: ${input.category}` : '',
+  ].filter(Boolean).join('\n');
+  const key = `watch:web-sites:v1:${createHash('sha256').update(prompt).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return JSON.parse(cached) as SiteSuggestion[];
+  const res = await fetch(`${config.DEEPSEEK_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.DEEPSEEK_API_KEY}` },
+    body: JSON.stringify({
+      model: config.DEEPSEEK_MODEL,
+      temperature: 0.2,
+      max_tokens: 900,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: SITES_PROMPT }, { role: 'user', content: prompt }],
+    }),
+    signal: AbortSignal.timeout(SITES_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`DeepSeek ${res.status}`);
+  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+  const sites = parseSites(data.choices?.[0]?.message?.content ?? '');
+  if (sites.length > 0) await redis.set(key, JSON.stringify(sites), 'EX', SITES_TTL_S).catch(() => undefined);
+  return sites;
+}
+
+/** Articoli recenti sul web (SearXNG): notizie e risultati generali dell'ultimo mese, senza doppioni. */
+export async function searchWeb(query: string): Promise<WebResult[]> {
+  const q = query.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!q) return [];
+  const key = `watch:web-search:v1:${createHash('sha256').update(q).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return JSON.parse(cached) as WebResult[];
+  const ask = async (categories: string) => {
+    const params = new URLSearchParams({ q, format: 'json', categories, time_range: 'month', safesearch: '0' });
+    const res = await fetch(`${config.SEARXNG_URL}/search?${params}`, { signal: AbortSignal.timeout(12_000) });
+    if (!res.ok) throw new Error(`SearXNG ${res.status}`);
+    const body = (await res.json()) as { results?: { url?: string; title?: string; content?: string; publishedDate?: string | null }[] };
+    return body.results ?? [];
+  };
+  const [news, general] = await Promise.allSettled([ask('news'), ask('general')]);
+  if (news.status === 'rejected' && general.status === 'rejected') throw new Error('Ricerca sul web non disponibile');
+  const seen = new Set<string>();
+  const out: WebResult[] = [];
+  for (const r of [...(news.status === 'fulfilled' ? news.value : []), ...(general.status === 'fulfilled' ? general.value : [])]) {
+    const u = r.url ? publicUrl(r.url) : null;
+    if (!u || !r.title) continue;
+    if (SOCIAL.test(u.hostname)) continue;
+    const k = u.href.replace(/[?#].*$/, '').replace(/\/$/, '');
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const date = r.publishedDate ? new Date(r.publishedDate) : null;
+    out.push({
+      url: u.href,
+      title: r.title.trim().slice(0, 300),
+      snippet: (r.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 280),
+      site: siteOf(u.href),
+      publishedAt: date && !Number.isNaN(date.getTime()) ? date.toISOString() : null,
+    });
+    if (out.length >= 30) break;
+  }
+  await redis.set(key, JSON.stringify(out), 'EX', WEB_TTL_S).catch(() => undefined);
+  return out;
+}
+
+/** Feed dichiarato nella pagina (<link rel="alternate" type="application/rss+xml|atom+xml">). */
+export function feedLinks(html: string, base: string): string[] {
+  const out: string[] = [];
+  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = m[0];
+    if (!/rel\s*=\s*["']?alternate/i.test(tag) || !/type\s*=\s*["']?application\/(rss|atom)\+xml/i.test(tag)) continue;
+    const href = tag.match(/href\s*=\s*["']([^"']+)["']/i)?.[1];
+    if (!href) continue;
+    try { out.push(new URL(href.replace(/&amp;/g, '&'), base).href); } catch { /* indirizzo non valido */ }
+  }
+  return [...new Set(out)];
+}
+
+/** Il sito risponde? Ha un feed? Solo la home, 8 secondi al massimo. */
+export interface SiteCheck { ok: boolean; feedUrl: string | null; finalUrl: string | null; latest: { title: string; url: string; publishedAt: string | null }[] }
+
+/** Ultimi articoli di un feed RSS/Atom (titolo, link, data), senza librerie. */
+export function feedEntries(xml: string, base: string, max = 3): { title: string; url: string; publishedAt: string | null }[] {
+  const decode = (t: string) => t.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ').trim();
+  const out: { title: string; url: string; publishedAt: string | null }[] = [];
+  for (const m of xml.matchAll(/<(item|entry)\b[\s\S]*?<\/\1>/gi)) {
+    const block = m[0];
+    const title = decode(block.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '');
+    const href = block.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*>/i)?.[1] ?? decode(block.match(/<link\b[^>]*>([\s\S]*?)<\/link>/i)?.[1] ?? '');
+    const date = decode(block.match(/<(pubDate|published|updated|dc:date)\b[^>]*>([\s\S]*?)<\/\1>/i)?.[2] ?? '');
+    let url: string | null = null;
+    try { url = href ? new URL(href, base).href : null; } catch { url = null; }
+    if (!title || !url || !publicUrl(url)) continue;
+    const d = date ? new Date(date) : null;
+    out.push({ title: title.slice(0, 300), url, publishedAt: d && !Number.isNaN(d.getTime()) ? d.toISOString() : null });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+export async function checkSite(raw: string): Promise<SiteCheck> {
+  const u = publicUrl(raw);
+  if (!u) return { ok: false, feedUrl: null, finalUrl: null, latest: [] };
+  const key = `watch:web-check:v2:${createHash('sha256').update(u.href).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return JSON.parse(cached) as SiteCheck;
+  let result: SiteCheck;
+  try {
+    const res = await fetch(u.href, {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36', Accept: 'text/html,application/xhtml+xml' },
+      signal: AbortSignal.timeout(8_000),
+    });
+    const finalUrl = publicUrl(res.url) ? res.url : null;
+    const html = res.ok ? (await res.text()).slice(0, 400_000) : '';
+    const feed = feedLinks(html, res.url).find((f) => !/comments/i.test(f)) ?? null;
+    // Anche un 403 dice che il sito esiste (protezione anti-bot): lo seguirà il worker
+    const feedUrl = feed && publicUrl(feed) ? feed : null;
+    // Gli ultimi articoli del sito, per capire cosa pubblica prima di seguirlo
+    let latest: SiteCheck['latest'] = [];
+    if (feedUrl) {
+      try {
+        const fr = await fetch(feedUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36' }, signal: AbortSignal.timeout(6_000) });
+        if (fr.ok) latest = feedEntries((await fr.text()).slice(0, 600_000), fr.url, 3);
+      } catch { /* niente anteprima: si segue lo stesso */ }
+    }
+    result = { ok: res.ok || res.status === 403 || res.status === 429, feedUrl, finalUrl, latest };
+  } catch {
+    result = { ok: false, feedUrl: null, finalUrl: null, latest: [] };
+  }
+  await redis.set(key, JSON.stringify(result), 'EX', 24 * 3600).catch(() => undefined);
+  return result;
+}
+
+// ── Pertinenza dei simili (DeepSeek) e traduzione dei titoli (dal server) ──────
+
+export type Relation = 'fatto' | 'tema';
+
+const JUDGE_TIMEOUT_MS = 15_000;
+const JUDGE_TTL_S = 7 * 24 * 3600;
+
+const JUDGE_PROMPT = [
+  'Ricevi un articolo e un elenco numerato di titoli di altri articoli, in varie lingue.',
+  'Per ogni titolo decidi: "fatto" se racconta lo stesso fatto o evento specifico dell\'articolo (anche con parole o lingua diverse);',
+  '"tema" se parla dello stesso argomento specifico con gli stessi soggetti principali, ma di un fatto diverso;',
+  'altrimenti è da scartare.',
+  'Sii severo: avere in comune un paese, un\'azienda, una parola o un argomento generico (Cina, AI, sicurezza, guerra) non basta.',
+  'Rispondi solo con JSON: {"items":[{"i":numero,"rel":"fatto"}]}, includendo solo i titoli da tenere, nell\'ordine dell\'elenco.',
+].join(' ');
+
+/** Titoli da tenere, con la relazione; null se il modello non è disponibile (si tiene tutto). */
+export function parseJudgement(answer: string, count: number): Map<number, Relation> | null {
+  let data: unknown;
+  try { data = JSON.parse(answer.replace(/^\s*```(?:json)?|```\s*$/g, '')); } catch { return null; }
+  const raw = (data as { items?: unknown } | null)?.items;
+  if (!Array.isArray(raw)) return null;
+  const out = new Map<number, Relation>();
+  for (const r of raw as Record<string, unknown>[]) {
+    const i = Number(r?.i);
+    if (!Number.isInteger(i) || i < 0 || i >= count) continue;
+    if (r.rel === 'fatto' || r.rel === 'tema') out.set(i, r.rel);
+  }
+  return out;
+}
+
+/** Quali titoli parlano davvero dello stesso fatto o tema dell'articolo (DeepSeek, in memoria 7 giorni). */
+export async function judgeSimilar(article: { title: string; titleIt?: string | null; text?: string | null }, titles: string[]): Promise<Map<number, Relation> | null> {
+  if (!config.DEEPSEEK_API_KEY || titles.length === 0) return null;
+  const prompt = [
+    `ARTICOLO: ${article.title}`,
+    article.titleIt && article.titleIt !== article.title ? `(in italiano: ${article.titleIt})` : '',
+    article.text ? `Testo: ${article.text.replace(/\s+/g, ' ').slice(0, 600)}` : '',
+    '',
+    'TITOLI:',
+    ...titles.map((t, i) => `${i}. ${t.replace(/\s+/g, ' ').slice(0, 220)}`),
+  ].join('\n');
+  const key = `watch:similar-judge:v1:${createHash('sha256').update(prompt).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return new Map(JSON.parse(cached) as [number, Relation][]);
+  try {
+    const res = await fetch(`${config.DEEPSEEK_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.DEEPSEEK_API_KEY}` },
+      body: JSON.stringify({
+        model: config.DEEPSEEK_MODEL,
+        temperature: 0,
+        max_tokens: 800,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: JUDGE_PROMPT }, { role: 'user', content: prompt }],
+      }),
+      signal: AbortSignal.timeout(JUDGE_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`DeepSeek ${res.status}`);
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    const judged = parseJudgement(data.choices?.[0]?.message?.content ?? '', titles.length);
+    if (judged) await redis.set(key, JSON.stringify([...judged]), 'EX', JUDGE_TTL_S).catch(() => undefined);
+    return judged;
+  } catch (err) {
+    console.error(`[similar] controllo di pertinenza non disponibile: ${(err as Error).message}`);
+    return null;
+  }
+}
+
+/**
+ * Titoli in italiano, dal server (stesso servizio pubblico di Google Traduttore del browser):
+ * nel browser la stessa chiamata viene fatta per centinaia di titoli e a volte viene rifiutata.
+ * null = già in italiano o traduzione non disponibile. In memoria 30 giorni.
+ */
+export async function translateTitles(titles: string[]): Promise<(string | null)[]> {
+  const keys = titles.map((t) => `watch:title-it:v1:${createHash('sha256').update(t).digest('hex')}`);
+  const cached = keys.length ? await redis.mget(...keys).catch(() => keys.map(() => null)) : [];
+  const out: (string | null)[] = cached.map((c) => (c === null ? null : c === '' ? null : c));
+  const missing = titles.map((t, i) => ({ t, i })).filter(({ i }) => cached[i] === null);
+  if (missing.length === 0) return out;
+  try {
+    const body = new URLSearchParams();
+    for (const { t } of missing) body.append('q', t);
+    const res = await fetch('https://translate.googleapis.com/translate_a/t?client=gtx&sl=auto&tl=it', { method: 'POST', body, signal: AbortSignal.timeout(8_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data: unknown = await res.json();
+    const rows = Array.isArray(data) && data.length === missing.length ? data : [data];
+    rows.forEach((r, k) => {
+      const m = missing[k];
+      if (!m) return;
+      const text = typeof r === 'string' ? r : Array.isArray(r) && typeof r[0] === 'string' ? r[0] : null;
+      const lang = Array.isArray(r) && typeof r[1] === 'string' ? r[1] : null;
+      const it = text && !lang?.startsWith('it') && text.trim().toLowerCase() !== m.t.trim().toLowerCase() ? text.trim() : null;
+      out[m.i] = it;
+      void redis.set(keys[m.i], it ?? '', 'EX', 30 * 24 * 3600).catch(() => undefined);
+    });
+  } catch (err) {
+    console.error(`[web-similar] traduzione non disponibile: ${(err as Error).message}`);
+  }
+  return out;
+}
+
+const OPPOSING_PROMPT = [
+  'Ricevi un articolo (con la sua tesi) e un elenco numerato di risultati di ricerca, in varie lingue.',
+  'Tieni solo quelli che trattano lo stesso argomento specifico con una posizione critica, contraria o diversa dalla tesi:',
+  '"contro" se la contestano apertamente, "critica" se ne mettono in luce limiti, rischi o dubbi.',
+  'Scarta quelli che la ripetono o la sostengono, quelli fuori tema e le pagine che non sono articoli (negozi, profili, elenchi).',
+  'Rispondi solo con JSON: {"items":[{"i":numero,"rel":"contro"}]}, nell\'ordine dell\'elenco.',
+].join(' ');
+
+export type Opposition = 'contro' | 'critica';
+
+/** Quali risultati sostengono la posizione opposta (DeepSeek, in memoria 7 giorni); null se non risponde. */
+export async function judgeOpposing(article: { title: string; thesis: string }, titles: string[]): Promise<Map<number, Opposition> | null> {
+  if (!config.DEEPSEEK_API_KEY || titles.length === 0) return null;
+  const prompt = [`ARTICOLO: ${article.title}`, `TESI: ${article.thesis}`, '', 'RISULTATI:', ...titles.map((t, i) => `${i}. ${t.replace(/\s+/g, ' ').slice(0, 260)}`)].join('\n');
+  const key = `watch:opposing-judge:v1:${createHash('sha256').update(prompt).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return new Map(JSON.parse(cached) as [number, Opposition][]);
+  try {
+    const res = await fetch(`${config.DEEPSEEK_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.DEEPSEEK_API_KEY}` },
+      body: JSON.stringify({
+        model: config.DEEPSEEK_MODEL,
+        temperature: 0,
+        max_tokens: 800,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: OPPOSING_PROMPT }, { role: 'user', content: prompt }],
+      }),
+      signal: AbortSignal.timeout(JUDGE_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`DeepSeek ${res.status}`);
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    let raw: unknown;
+    try { raw = (JSON.parse(data.choices?.[0]?.message?.content ?? '') as { items?: unknown }).items; } catch { return null; }
+    if (!Array.isArray(raw)) return null;
+    const out = new Map<number, Opposition>();
+    for (const r of raw as Record<string, unknown>[]) {
+      const i = Number(r?.i);
+      if (Number.isInteger(i) && i >= 0 && i < titles.length && (r.rel === 'contro' || r.rel === 'critica')) out.set(i, r.rel);
+    }
+    await redis.set(key, JSON.stringify([...out]), 'EX', JUDGE_TTL_S).catch(() => undefined);
+    return out;
+  } catch (err) {
+    console.error(`[procon] filtro degli articoli contrari non disponibile: ${(err as Error).message}`);
+    return null;
+  }
+}

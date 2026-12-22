@@ -19,6 +19,8 @@ const envSchema = z.object({
   DEEPSEEK_API_KEY: z.string().optional(),
   DEEPSEEK_BASE_URL: z.string().url().default('https://api.deepseek.com'),
   DEEPSEEK_MODEL: z.string().default('deepseek-chat'),
+  // Motore di ricerca per "Cerca simili sul web" (SearXNG, rete docker searxng_searxng)
+  SEARXNG_URL: z.string().url().default('http://searxng:8080'),
 });
 
 const parsed = envSchema.safeParse(process.env);

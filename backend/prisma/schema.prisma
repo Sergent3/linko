@@ -221,6 +221,8 @@ model WatchSource {
   position   Int           @default(0) // ordine personalizzato nella colonna Fonti
   // Come arrivano le novità: solo in Linko, anche come notifica Telegram, o in un riepilogo al giorno
   delivery   WatchDelivery @default(NORMAL)
+  // Da non perdere: i suoi non letti stanno in cima alla Rivista finché non si leggono
+  mustRead   Boolean       @default(false)
   fetcher    WatchFetcher  @default(SERVER)
 
   // Frequenza: base scelta dall'utente, corrente adattata all'attività
@@ -233,6 +235,9 @@ model WatchSource {
   failCount     Int         @default(0)
   lastCheckedAt DateTime?
   nextCheckAt   DateTime    @default(now())
+
+  // Non letti visibili. Lo aggiorna il trigger watch_item_unread_count.
+  unreadCount Int @default(0)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -293,8 +298,11 @@ model WatchItem {
   @@index([userId, isRead, firstSeenAt])
   @@index([userId, firstSeenAt(sort: Desc)])
   @@index([userId, listedAt(sort: Desc)])
-  // + indice a trigrammi per la ricerca (titolo, titleIt, url, abstract, autori),
-  //   fatto a mano: 20261129120000_watch_item_paper. Prisma non lo può descrivere qui.
+  // + indici fatti a mano (Prisma non li descrive):
+  //   WatchItem_source_unread_listed_idx (sourceId, listedAt DESC, id DESC)
+  //     INCLUDE (userId, key, title) WHERE NOT isRead AND NOT isHidden — scelte della rivista
+  //   WatchItem_source_listed_idx (sourceId, listedAt DESC) WHERE NOT isHidden — volume a 7 giorni
+  //   trigrammi: 20261129120000_watch_item_paper
 }
 
 // Tag messi a mano su un aggiornamento (selezionando una parola del titolo o del testo)
@@ -363,6 +371,8 @@ model WatchCategory {
   hiddenFromAll Boolean  @default(false)
   // Sezione nascosta: la categoria sparisce ovunque finché non si sblocca col PIN
   hidden        Boolean  @default(false)
+  // Schede della categoria nella rivista intera («Tutti»); null = quantità predefinita
+  allLimit      Int?
   updatedAt     DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)

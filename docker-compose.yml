@@ -3,6 +3,10 @@ version: '3.9'
 networks:
   linko-net:
     driver: bridge
+  # Rete di SearXNG (~/searxng): il backend la usa per "Cerca simili sul web"
+  searxng:
+    external: true
+    name: searxng_searxng
 services:
   # ── Infrastructure ─────────────────────────────────────────────────────────
 
@@ -10,7 +14,8 @@ services:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
     networks: [linko-net]
-    command: postgres -c unix_socket_directories=''
+    shm_size: 4gb
+    command: postgres -c unix_socket_directories='' -c shared_buffers=4GB -c effective_cache_size=8GB -c maintenance_work_mem=512MB -c effective_io_concurrency=2
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-linko}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-linkopass}
@@ -54,7 +59,7 @@ services:
       dockerfile: Dockerfile
       target: prebuilt   # compilato: dopo una modifica lanciare scripts/build-prod.sh
     restart: unless-stopped
-    networks: [linko-net]
+    networks: [linko-net, searxng]
     security_opt:
       - apparmor:unconfined
     depends_on:
@@ -72,6 +77,7 @@ services:
       WATCH_SECRET_KEY: ${WATCH_SECRET_KEY:?WATCH_SECRET_KEY mancante in .env}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
       JWT_EXPIRY: ${JWT_EXPIRY:-15m}
       JWT_REFRESH_EXPIRY_DAYS: ${JWT_REFRESH_EXPIRY_DAYS:-365}

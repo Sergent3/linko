@@ -221,6 +221,8 @@ model WatchSource {
   position   Int           @default(0) // ordine personalizzato nella colonna Fonti
   // Come arrivano le novità: solo in Linko, anche come notifica Telegram, o in un riepilogo al giorno
   delivery   WatchDelivery @default(NORMAL)
+  // Da non perdere: i suoi non letti stanno in cima alla Rivista finché non si leggono
+  mustRead   Boolean       @default(false)
   fetcher    WatchFetcher  @default(SERVER)
 
   // Frequenza: base scelta dall'utente, corrente adattata all'attività
@@ -233,6 +235,9 @@ model WatchSource {
   failCount     Int         @default(0)
   lastCheckedAt DateTime?
   nextCheckAt   DateTime    @default(now())
+
+  // Non letti visibili. Lo aggiorna il trigger watch_item_unread_count.
+  unreadCount Int @default(0)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -363,6 +368,8 @@ model WatchCategory {
   hiddenFromAll Boolean  @default(false)
   // Sezione nascosta: la categoria sparisce ovunque finché non si sblocca col PIN
   hidden        Boolean  @default(false)
+  // Schede della categoria nella rivista intera («Tutti»); null = quantità predefinita
+  allLimit      Int?
   updatedAt     DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)

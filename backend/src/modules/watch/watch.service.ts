@@ -20,9 +20,18 @@ import { packSummary, plainText, summarize, summarizeBrief, unpackSummary } from
 import { publicImage, rewriteOnionImages } from '../../lib/onion-image';
 import { TAG_SELECT, chipSearch, flatTags, listSearchChips } from './item-tags';
 import { cleanImageUrl, duplicateKeys, knownImage, pickForMagazine } from './magazine';
+import { mergeCategoryOrder, positionsFor } from './category-order';
+import { clusterStories, scoreStory, splitOutlet, type StoryReason } from './stories';
+import { checkSite, judgeOpposing, judgeSimilar, publicUrl, searchWeb, siteOf, suggestSites, translateTitles } from './web-similar';
+import { redis } from '../../lib/redis';
+import { askProCon, type ProCon } from './procon';
+import { scoreSimilar } from './similar-score';
 import { paperAsHtml, readPaper } from './paper';
-import { renderPdfPage } from './paper-pdf';
+import { loadPaperPicks, loadPaperShelf, paperPool, matchPapers, paperSourceCounts, rememberPaperTaste } from './papers.service';
+import { cachedPdf, renderPdfPage } from './paper-pdf';
+import { signPdfFileTicket } from './pdf-ticket';
 import type { CreateDomainMoveDto, CreateSourceDto, ListItemsDto, MagazineDto, SOURCE_TYPES, SummaryDto, SummarizeTextDto, TitleTranslationsDto, PreviewDto, ReadAllDto, SaveCredentialDto, UpdateItemDto, UpdateSourceDto } from './watch.schema';
+import { createSourceSchema } from './watch.schema';
 
 const PREVIEW_TIMEOUT_MS = 90_000;
 // Job che l'utente aspetta: conservati qualche secondo (se spariscono subito waitUntilFinished
@@ -84,8 +93,70 @@ function categoryOf(s: Categorized): string | null {
   return s.category ?? (s.bookmark?.deletedAt ? null : s.bookmark?.folder?.name) ?? null;
 }
 
-/** Categoria di ciascuna fonte dell'utente (id -> categoria), con l'eredità dal padre del sito. */
-async function resolveCategories(userId: string, sources?: (Categorized & { id: string; url: string })[]) {
+const CATEGORY_TTL_MS = 45_000;
+const MAG_SOURCE_TTL_MS = 20_000;
+const MAG_STAT_TTL_MS = 20_000;
+const categoryCache = new Map<string, { at: number; map: Map<string, string | null> }>();
+const categoryInflight = new Map<string, Promise<Map<string, string | null>>>();
+type IndexedBookmark = { host: string; folder: string; segs: Set<string> };
+const bookmarkIndexCache = new Map<string, { at: number; byDomain: Map<string, IndexedBookmark[]> }>();
+const magStatCache = new Map<string, { at: number; rows: { sourceId: string; vol: number; fresh: number }[] }>();
+
+function magazineSourceRows(userId: string) {
+  return prisma.watchSource.findMany({
+    where: { userId },
+    select: { id: true, name: true, url: true, kind: true, isActive: true, position: true, category: true, createdAt: true, mustRead: true, ...WITH_FOLDER },
+  });
+}
+const magSourceCache = new Map<string, { at: number; rows: Awaited<ReturnType<typeof magazineSourceRows>> }>();
+
+/** Dopo un cambio di fonti o categorie il prossimo elenco rilegge, senza aspettare il TTL. */
+function forgetWatchCaches(userId: string) {
+  categoryCache.delete(userId);
+  categoryInflight.delete(userId);
+  bookmarkIndexCache.delete(userId);
+  magSourceCache.delete(userId);
+  for (const key of magStatCache.keys()) if (key.startsWith(`${userId}|`)) magStatCache.delete(key);
+}
+
+/** Stessi punteggi di closestBookmark, ma solo sui segnalibri dello stesso dominio registrato. */
+function indexedFolder(url: string, byDomain: Map<string, IndexedBookmark[]>): string | null {
+  const host = hostOf(url);
+  if (!host) return null;
+  const list = byDomain.get(registeredDomain(host));
+  if (!list?.length) return null;
+  const segs = segmentsOf(url);
+  let best: { score: number; folder: string } | null = null;
+  for (const b of list) {
+    let shared = 0;
+    for (const part of b.segs) if (segs.has(part)) shared++;
+    const score = (b.host === host ? 1000 : 0) + shared * 10 + (b.segs.size === 0 ? 1 : 0);
+    if (!best || score > best.score) best = { score, folder: b.folder };
+  }
+  return best?.folder ?? null;
+}
+
+async function bookmarkIndex(userId: string) {
+  const hit = bookmarkIndexCache.get(userId);
+  if (hit && Date.now() - hit.at < CATEGORY_TTL_MS) return hit.byDomain;
+  const rows = (await prisma.bookmark.findMany({
+    where: { userId, deletedAt: null, folderId: { not: null } },
+    select: { url: true, folder: { select: { name: true } } },
+  })).flatMap((b) => (b.folder ? [{ url: b.url, folder: b.folder.name }] : []));
+  const byDomain = new Map<string, IndexedBookmark[]>();
+  for (const b of rows) {
+    const host = hostOf(b.url);
+    if (!host) continue;
+    const rec = { host, folder: b.folder, segs: segmentsOf(b.url) };
+    const key = registeredDomain(host);
+    const list = byDomain.get(key);
+    if (list) list.push(rec); else byDomain.set(key, [rec]);
+  }
+  bookmarkIndexCache.set(userId, { at: Date.now(), byDomain });
+  return byDomain;
+}
+
+async function computeCategories(userId: string, sources?: (Categorized & { id: string; url: string })[]) {
   const all = sources ?? await prisma.watchSource.findMany({ where: { userId }, select: { id: true, url: true, category: true, ...WITH_FOLDER } });
   // Padre del sito: la fonte con categoria propria e indirizzo più corto (di solito la home)
   const parent = new Map<string, { url: string; category: string }>();
@@ -96,15 +167,31 @@ async function resolveCategories(userId: string, sources?: (Categorized & { id: 
     const cur = parent.get(site);
     if (!cur || s.url.length < cur.url.length) parent.set(site, { url: s.url, category: own });
   }
-  // Nessuna fonte padre: vale la cartella del segnalibro più simile dello stesso sito
-  const bookmarks = (await prisma.bookmark.findMany({
-    where: { userId, deletedAt: null, folderId: { not: null } },
-    select: { url: true, folder: { select: { name: true } } },
-  })).flatMap((b) => (b.folder ? [{ url: b.url, folder: b.folder.name }] : []));
-  return new Map(all.map((s) => {
+  const byDomain = await bookmarkIndex(userId);
+  const map = new Map(all.map((s) => {
     const site = hostOf(s.url);
-    return [s.id, categoryOf(s) ?? (site ? parent.get(site)?.category : undefined) ?? closestBookmarkFolder(s.url, bookmarks)];
+    return [s.id, categoryOf(s) ?? (site ? parent.get(site)?.category : undefined) ?? indexedFolder(s.url, byDomain) ?? null] as const;
   }));
+  categoryCache.set(userId, { at: Date.now(), map });
+  return map;
+}
+
+/**
+ * Categoria di ciascuna fonte dell'utente (id -> categoria), con l'eredità dal padre del sito.
+ * Un clic di categoria la chiedeva due o tre volte: la seconda arriva dalla cache, e le chiamate
+ * partite insieme condividono lo stesso calcolo.
+ */
+async function resolveCategories(userId: string, sources?: (Categorized & { id: string; url: string })[]) {
+  const hit = categoryCache.get(userId);
+  if (hit && Date.now() - hit.at < CATEGORY_TTL_MS) return hit.map;
+  if (!sources) {
+    const pending = categoryInflight.get(userId);
+    if (pending) return pending;
+    const run = computeCategories(userId).finally(() => categoryInflight.delete(userId));
+    categoryInflight.set(userId, run);
+    return run;
+  }
+  return computeCategories(userId, sources);
 }
 
 /** Dominio registrato (ultime due parti): rss.arxiv.org e arxiv.org sono lo stesso sito. */
@@ -188,12 +275,6 @@ export async function listSources(userId: string, revealHidden = false) {
     include: WITH_FOLDER,
     orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
   });
-  const unread = await prisma.watchItem.groupBy({
-    by: ['sourceId'],
-    where: { userId, isRead: false, isHidden: false },
-    _count: { _all: true },
-  });
-  const counts = new Map(unread.map((u) => [u.sourceId, u._count._all]));
   const [categories, hidden, off, secret] = await Promise.all([resolveCategories(userId, sources), hiddenCategories(userId), hiddenKinds(userId), hiddenSectionNames(userId)]);
   return sources
     // Fonti di sezioni nascoste: fuori da ovunque finché non si sblocca col PIN
@@ -201,13 +282,29 @@ export async function listSources(userId: string, revealHidden = false) {
     .map((s) => {
       const src = withCategory(s, categories);
       const type = sourceType(s);
-      return { ...src, unreadCount: counts.get(s.id) ?? 0, hiddenFromAll: !!src.category && hidden.has(src.category), hidden: !!src.category && secret.has(src.category), sourceType: type, typeOff: isTypeOff(off, type, src.category) };
+      return { ...src, unreadCount: s.unreadCount, hiddenFromAll: !!src.category && hidden.has(src.category), hidden: !!src.category && secret.has(src.category), sourceType: type, typeOff: isTypeOff(off, type, src.category) };
     });
 }
 
 /** La categoria risolta appartiene a una sezione nascosta? */
 function isInHiddenSection(category: string | null | undefined, hiddenNames: Set<string>): boolean {
   return !!category && hiddenNames.has(category);
+}
+
+/** Schede per categoria nella rivista intera, dove l'utente le ha scelte. */
+async function categoryAllLimits(userId: string): Promise<Map<string, number>> {
+  const rows = await prisma.watchCategory.findMany({ where: { userId, allLimit: { not: null } }, select: { name: true, allLimit: true } });
+  return new Map(rows.map((r) => [r.name, r.allLimit as number]));
+}
+
+/** Quante schede mostra la categoria in «Tutti» (null = quantità predefinita). */
+export async function setCategoryAllLimit(name: string, limit: number | null, userId: string) {
+  await prisma.watchCategory.upsert({
+    where: { userId_name: { userId, name } },
+    create: { userId, name, allLimit: limit },
+    update: { allLimit: limit },
+  });
+  return { name, allLimit: limit };
 }
 
 /** Categorie escluse dalla vista "Tutti". */
@@ -316,6 +413,7 @@ export async function createSource(dto: CreateSourceDto, userId: string) {
       bookmarkId: dto.bookmarkId,
     },
   });
+  forgetWatchCaches(userId);
   return withCategory(created, await resolveCategories(userId));
 }
 
@@ -352,6 +450,7 @@ export async function updateSource(id: string, dto: UpdateSourceDto, userId: str
       ...((reactivated || reconfigured) && { failCount: 0, lastError: null, nextCheckAt: new Date() }),
     },
   });
+  forgetWatchCaches(userId);
   return withCategory(updated, await resolveCategories(userId));
 }
 
@@ -367,7 +466,34 @@ export async function reorderSources(ids: string[], userId: string) {
   const rest = sources.map((s) => s.id).filter((id) => !listed.includes(id));
   const order = [...listed, ...rest];
   await prisma.$transaction(order.map((id, position) => prisma.watchSource.update({ where: { id }, data: { position } })));
+  forgetWatchCaches(userId);
   return listSources(userId);
+}
+
+/**
+ * Ordine delle categorie scelto dall'utente. Non ha una tabella sua: riscrive le posizioni delle
+ * fonti (come il trascinamento nella colonna Fonti), così Lista, Rivista e Panoramica restano allineate.
+ * Le categorie non elencate (sezioni nascoste ancora bloccate) restano dove sono.
+ */
+export async function reorderCategories(names: string[], userId: string) {
+  const sources = await prisma.watchSource.findMany({
+    where: { userId },
+    include: WITH_FOLDER,
+    orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+  });
+  const categories = await resolveCategories(userId, sources);
+  const categoryOf = (s: { id: string }) => categories.get(s.id) ?? null;
+  const current = [...new Set(sources.map(categoryOf).filter((c): c is string => c !== null))];
+  const order = mergeCategoryOrder(current, names);
+  const ids = positionsFor(sources, categoryOf, order);
+  if (ids.length > 0) {
+    await prisma.$executeRaw`
+      UPDATE "WatchSource" AS s SET position = (o.pos - 1)::int
+      FROM unnest(${ids}::text[]) WITH ORDINALITY AS o(id, pos)
+      WHERE s.id = o.id AND s."userId" = ${userId} AND s.position <> (o.pos - 1)::int`;
+  }
+  forgetWatchCaches(userId);
+  return { categories: order };
 }
 
 /** Rinomina una categoria su tutte le fonti dell'utente; con "to" null la toglie. */
@@ -384,13 +510,16 @@ export async function renameCategory(from: string, to: string | null, userId: st
   if (pref) {
     await prisma.watchCategory.delete({ where: { userId_name: { userId, name: from } } });
     if (to !== null && pref.hiddenFromAll) await setCategoryHidden(to, true, userId);
+    if (to !== null && pref.allLimit !== null) await setCategoryAllLimit(to, pref.allLimit, userId);
   }
+  forgetWatchCaches(userId);
   return { updated: count + fromFolder.count };
 }
 
 export async function deleteSource(id: string, userId: string) {
   await assertSource(id, userId);
   await prisma.watchSource.delete({ where: { id } });
+  forgetWatchCaches(userId);
 }
 
 /** Elimina del tutto una categoria: cancella le fonti che vi appartengono — sia per
@@ -416,6 +545,7 @@ export async function deleteCategory(name: string, userId: string) {
     await tx.watchCategory.deleteMany({ where: { userId, name } });
     return del.count;
   });
+  forgetWatchCaches(userId);
   return { deletedSources };
 }
 
@@ -510,6 +640,16 @@ function hostOf(url: string): string {
   try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; }
 }
 
+const listCountCache = new Map<string, { at: number; total: number }>();
+const LIST_COUNT_TTL_MS = 20_000;
+
+/** Conteggio della lista senza ricerca: si ripete a ogni clic e a ogni minuto. */
+function listCountKey(userId: string, dto: ListItemsDto, revealHidden: boolean): string | null {
+  // Ricerca, chip e filtro stella: il totale si ricalcola (la stella cambia quando si vuole)
+  if (dto.q || dto.tagId || dto.mustRead) return null;
+  return [userId, dto.sourceId ?? '', dto.domain ?? '', dto.category ?? '', dto.unread === undefined ? '' : dto.unread ? '1' : '0', revealHidden ? '1' : '0'].join('|');
+}
+
 export async function listItems(dto: ListItemsDto, userId: string, revealHidden = false) {
   const base = {
     userId,
@@ -517,6 +657,7 @@ export async function listItems(dto: ListItemsDto, userId: string, revealHidden 
     // La ricerca resta dentro la fonte, il sito o la categoria selezionata
     ...(await scopeFor(userId, dto, revealHidden)),
     ...(dto.unread !== undefined && { isRead: !dto.unread }),
+    ...(dto.mustRead && { source: { mustRead: true } }),
   };
   let where: Prisma.WatchItemWhereInput = base;
   let search: { complete: boolean; terms: string[][]; concepts: string[][] } | undefined;
@@ -540,6 +681,14 @@ export async function listItems(dto: ListItemsDto, userId: string, revealHidden 
     where = { ...base, id: { in: ids } };
     search = { complete: tier.complete || !!chip, terms: match.terms, concepts: concepts ?? [] };
   }
+  const countKey = listCountKey(userId, dto, revealHidden);
+  const hit = countKey ? listCountCache.get(countKey) : undefined;
+  const countPromise = hit && Date.now() - hit.at < LIST_COUNT_TTL_MS
+    ? Promise.resolve(hit.total)
+    : prisma.watchItem.count({ where }).then((n) => {
+        if (countKey) listCountCache.set(countKey, { at: Date.now(), total: n });
+        return n;
+      });
   const [rows, total] = await Promise.all([
     prisma.watchItem.findMany({
       where,
@@ -548,7 +697,7 @@ export async function listItems(dto: ListItemsDto, userId: string, revealHidden 
       take: dto.limit,
       include: { source: { select: { id: true, name: true, kind: true, mode: true, delivery: true } }, ...TAG_SELECT },
     }),
-    prisma.watchItem.count({ where }),
+    countPromise,
   ]);
   const data = rows.map(flatTags);
   return { data, meta: { page: dto.page, limit: dto.limit, total, totalPages: Math.ceil(total / dto.limit), ...(search && { search }) } };
@@ -564,38 +713,107 @@ const ITEM_SOURCE = { source: { select: { id: true, name: true, kind: true, mode
 interface MagazineRow { id: string; sourceId: string; key: string; title: string; listedAt: Date; vol: number; fresh: number }
 
 /**
+ * Volume degli ultimi 7 giorni e non letti del periodo, per fonte.
+ * Il volume usa WatchItem_source_listed_idx (una pagina per fonte). I non letti usano
+ * l'indice parziale per data. Insieme stanno sotto i 100 ms; l'aggregato sulla tabella intera no.
+ */
+async function magazineStats(
+  userId: string,
+  days: number,
+  sourceIds: string[],
+): Promise<{ sourceId: string; vol: number; fresh: number }[]> {
+  if (sourceIds.length === 0) return [];
+  const [vols, fresh] = await Promise.all([
+    prisma.$queryRaw<{ sourceId: string; vol: number }[]>(Prisma.sql`
+      SELECT s.id AS "sourceId", c.vol
+      FROM unnest(${sourceIds}::text[]) AS s(id)
+      JOIN LATERAL (
+        SELECT count(*)::int AS vol
+        FROM "WatchItem"
+        WHERE "sourceId" = s.id
+          AND NOT "isHidden"
+          AND "listedAt" > now() - interval '7 days'
+          AND "listedAt" <= now()
+      ) c ON true
+      WHERE c.vol > 0`),
+    prisma.$queryRaw<{ sourceId: string; fresh: number }[]>(Prisma.sql`
+      SELECT "sourceId", count(*)::int AS fresh
+      FROM "WatchItem"
+      WHERE "userId" = ${userId}
+        AND NOT "isRead" AND NOT "isHidden"
+        AND "listedAt" >= now() - make_interval(days => ${days}::int)
+        AND "listedAt" <= now()
+        AND "sourceId" = ANY(${sourceIds}::text[])
+      GROUP BY "sourceId"`),
+  ]);
+  const byId = new Map<string, { sourceId: string; vol: number; fresh: number }>();
+  for (const v of vols) byId.set(v.sourceId, { sourceId: v.sourceId, vol: Number(v.vol), fresh: 0 });
+  for (const f of fresh) {
+    const n = Number(f.fresh);
+    const row = byId.get(f.sourceId);
+    if (row) row.fresh = n;
+    else byId.set(f.sourceId, { sourceId: f.sourceId, vol: 0, fresh: n });
+  }
+  return [...byId.values()];
+}
+
+/**
  * Rivista: gli aggiornamenti non letti del periodo, pochi per fonte e divisi per categoria.
  * Restano fuori le fonti spente, le categorie escluse da "Tutti" e i tipi di fonte spenti.
  * Con una ricerca (q) al posto dei non letti ci sono gli elementi trovati del periodo, letti
  * compresi, e i conteggi (sezioni, argomenti, fonti) sono dei risultati.
  */
+// ── Da non perdere ───────────────────────────────────────────────────────────
+// La Rivista dice quali fonti hanno la stella; con mustRead=true mostra solo quelle (filtro).
+
+/** Id delle fonti "da non perdere" (stella), per Rivista, Paper e Lista. */
+export async function mustReadSourceIds(userId: string): Promise<string[]> {
+  return (await prisma.watchSource.findMany({ where: { userId, mustRead: true }, select: { id: true } })).map((s) => s.id);
+}
+
 export async function magazine(dto: MagazineDto, userId: string, revealHidden = false) {
+  const [res, mustReadSources] = await Promise.all([magazineCore(dto, userId, revealHidden), mustReadSourceIds(userId)]);
+  return { ...res, mustReadSources };
+}
+
+async function magazineCore(dto: MagazineDto, userId: string, revealHidden = false) {
+  const cachedSources = magSourceCache.get(userId);
   const [all, hidden, off, secret] = await Promise.all([
-    prisma.watchSource.findMany({
-      where: { userId },
-      select: { id: true, url: true, kind: true, isActive: true, position: true, category: true, ...WITH_FOLDER },
-    }),
+    cachedSources && Date.now() - cachedSources.at < MAG_SOURCE_TTL_MS
+      ? Promise.resolve(cachedSources.rows)
+      : magazineSourceRows(userId).then((rows) => {
+          magSourceCache.set(userId, { at: Date.now(), rows });
+          return rows;
+        }),
     hiddenCategories(userId),
     hiddenKinds(userId),
     hiddenSectionNames(userId),
   ]);
-  const categories = await resolveCategories(userId, all);
+  const [categories, allLimits] = await Promise.all([resolveCategories(userId, all), categoryAllLimits(userId)]);
   const wanted = dto.category === undefined ? undefined : dto.category === '-' ? null : dto.category;
   // Tutte le fonti accese; fuori le sezioni nascoste finché non si sblocca col PIN
-  const eligible = all.filter((s) => s.isActive
+  const visible = all.filter((s) => s.isActive
     && !isTypeOff(off, sourceType(s), categories.get(s.id) ?? null)
     && (revealHidden || !isInHiddenSection(categories.get(s.id), secret)));
+  // Filtro stella: articoli solo dalle fonti da non perdere; le categorie restano tutte (da visible)
+  const eligible = dto.mustRead ? visible.filter((s) => s.mustRead) : visible;
   const empty = { days: dto.days, topics: [] as never[], sections: [] as never[] };
-  if (eligible.length === 0) return empty;
+  if (visible.length === 0) return empty;
 
-  // Due query leggere invece di una sola che ordina tutti i 7 giorni:
-  //  - picks: i più recenti non letti del periodo per fonte. Filtrando prima il periodo, usa
-  //    l'indice (userId, listedAt) e ordina in memoria poche migliaia di righe, non ~200k.
-  //  - counts: volume della fonte (7 giorni) e non letti del periodo, come aggregato per fonte.
+  // picks: i più recenti non letti del periodo, uno spicchio di indice per fonte
+  // (WatchItem_source_unread_listed_idx). La finestra su tutti i non letti ordinava
+  // ~165k righe e le scriveva su disco. In ricerca l'insieme è già ristretto agli id trovati.
+  // counts: volume 7 giorni e non letti del periodo, per ordinare le fonti e i totali.
   const sourceIds = eligible.map((s) => s.id);
-  const inPeriod = Prisma.sql`"userId" = ${userId} AND NOT "isHidden"
+  // Una categoria aperta non rilegge gli articoli di tutte le altre
+  const pickIds = wanted === undefined
+    ? sourceIds
+    : eligible.filter((s) => (categories.get(s.id) ?? null) === wanted).map((s) => s.id);
+  const periodOf = (ids: string[]) => Prisma.sql`"userId" = ${userId} AND NOT "isHidden"
     AND "listedAt" >= now() - make_interval(days => ${dto.days}::int) AND "listedAt" <= now()
-    AND "sourceId" = ANY(${sourceIds}::text[])`;
+    AND "sourceId" = ANY(${ids}::text[])`;
+  const inPeriod = periodOf(sourceIds);
+  const pickPeriod = periodOf(pickIds);
 
   // Ricerca: gli elementi trovati, ristretti alle fonti visibili e al periodo; se qualcuno ha
   // tutte le parole restano solo quelli (come nella lista degli aggiornamenti)
@@ -619,22 +837,39 @@ export async function magazine(dto: MagazineDto, userId: string, revealHidden = 
     for (const r of found) if (kept.has(r.id)) hits.set(r.sourceId, (hits.get(r.sourceId) ?? 0) + 1);
     search = { complete: tier.complete || !!chip, terms: match.terms, concepts: concepts ?? [], ids: [...kept], hits };
   }
+  // In evidenza: le storie (stesso fatto da più fonti) ordinate per importanza; non con la ricerca
+  const stories = dto.order === 'stories' && !search;
+  const statKey = `${userId}|${dto.days}|${revealHidden ? 1 : 0}|${sourceIds.length}|${sourceIds[0] ?? ''}|${sourceIds[sourceIds.length - 1] ?? ''}`;
+  const statHit = magStatCache.get(statKey);
   const [picks, counts] = await Promise.all([
-    prisma.$queryRaw<Omit<MagazineRow, 'vol' | 'fresh'>[]>(Prisma.sql`
-      SELECT id, "sourceId", key, title, "listedAt" FROM (
-        SELECT id, "sourceId", key, title, "listedAt",
-          row_number() OVER (PARTITION BY "sourceId" ORDER BY "listedAt" DESC, id DESC) AS rn
-        FROM "WatchItem"
-        WHERE ${inPeriod} AND ${search ? Prisma.sql`id = ANY(${search.ids}::text[])` : Prisma.sql`NOT "isRead"`}
-      ) t WHERE rn <= ${dto.perSource}::int`),
-    prisma.$queryRaw<{ sourceId: string; vol: number; fresh: number }[]>(Prisma.sql`
-      SELECT "sourceId", count(*)::int AS vol,
-        count(*) FILTER (WHERE NOT "isRead" AND "listedAt" >= now() - make_interval(days => ${dto.days}::int))::int AS fresh
-      FROM "WatchItem"
-      WHERE "userId" = ${userId} AND NOT "isHidden"
-        AND "listedAt" > now() - interval '7 days' AND "listedAt" <= now()
-        AND "sourceId" = ANY(${sourceIds}::text[])
-      GROUP BY "sourceId"`),
+    pickIds.length === 0 ? Promise.resolve([]) : search
+      ? prisma.$queryRaw<Omit<MagazineRow, 'vol' | 'fresh'>[]>(Prisma.sql`
+        SELECT id, "sourceId", key, title, "listedAt" FROM (
+          SELECT id, "sourceId", key, title, "listedAt",
+            row_number() OVER (PARTITION BY "sourceId" ORDER BY "listedAt" DESC, id DESC) AS rn
+          FROM "WatchItem"
+          WHERE ${pickPeriod} AND id = ANY(${search.ids}::text[])
+        ) t WHERE rn <= ${dto.perSource}::int`)
+      : prisma.$queryRaw<Omit<MagazineRow, 'vol' | 'fresh'>[]>(Prisma.sql`
+        SELECT w.id, s.id AS "sourceId", w.key, w.title, w."listedAt"${stories ? Prisma.sql`, w.url, w."titleIt"` : Prisma.empty}
+        FROM unnest(${pickIds}::text[]) AS s(id)
+        JOIN LATERAL (
+          SELECT id, key, title, "listedAt"${stories ? Prisma.sql`, url, "titleIt"` : Prisma.empty}
+          FROM "WatchItem"
+          WHERE "sourceId" = s.id
+            AND "userId" = ${userId}
+            AND NOT "isHidden" AND NOT "isRead"
+            AND "listedAt" >= now() - make_interval(days => ${dto.days}::int)
+            AND "listedAt" <= now()
+          ORDER BY "listedAt" DESC, id DESC
+          LIMIT ${dto.perSource}::int
+        ) w ON true`),
+    statHit && Date.now() - statHit.at < MAG_STAT_TTL_MS
+      ? Promise.resolve(statHit.rows)
+      : magazineStats(userId, dto.days, sourceIds).then((rows) => {
+          magStatCache.set(statKey, { at: Date.now(), rows });
+          return rows;
+        }),
   ]);
   const bySource = new Map(counts.map((c) => [c.sourceId, c]));
   // fresh: i non letti del periodo della fonte, o con la ricerca i suoi risultati
@@ -643,7 +878,7 @@ export async function magazine(dto: MagazineDto, userId: string, revealHidden = 
 
   // Sezioni nell'ordine della colonna Fonti (prima posizione tra le fonti della categoria), "senza categoria" in fondo
   const order = new Map<string | null, number>();
-  for (const s of eligible) {
+  for (const s of visible) {
     const cat = categories.get(s.id) ?? null;
     order.set(cat, Math.min(order.get(cat) ?? Infinity, s.position));
   }
@@ -658,11 +893,27 @@ export async function magazine(dto: MagazineDto, userId: string, revealHidden = 
     || (a ?? '').localeCompare(b ?? '', 'it');
   const totalOf = (list: MagazineRow[]) => [...new Map(list.map((r) => [r.sourceId, r.fresh])).values()].reduce((a, b) => a + b, 0);
   // Argomenti: tutte le categorie con fonti accese, anche senza novità nel periodo o escluse da "Tutti"
+  // Totali da tutte le fonti (non dagli articoli letti): aprendo una categoria si leggono solo i suoi,
+  // e le altre pillole risultavano vuote, "spente"
+  const totalByCategory = new Map<string | null, number>();
+  for (const src of eligible) {
+    const cat = categories.get(src.id) ?? null;
+    totalByCategory.set(cat, (totalByCategory.get(cat) ?? 0) + freshOf(src.id));
+  }
   const topics = [...order.keys()].sort(inOrder).map((category) => ({
     category,
-    total: totalOf(byCategory.get(category) ?? []),
+    total: totalByCategory.get(category) ?? 0,
     hiddenFromAll: category !== null && hidden.has(category),
+    allLimit: category !== null ? allLimits.get(category) ?? null : null,
   }));
+  // Rivista intera: ogni categoria può avere la sua quantità di schede
+  const limitOf = (category: string | null) => (wanted === undefined && category !== null ? allLimits.get(category) ?? dto.limit : dto.limit);
+  if (stories) {
+    return magazineStories({
+      dto, userId, topics, inOrder, totalOf, eligible, limitOf, across: wanted === undefined,
+      lists: [...byCategory].filter(([category]) => (wanted === undefined ? !(category !== null && hidden.has(category)) : category === wanted)),
+    });
+  }
   const drafts = [...byCategory]
     // Una sezione chiesta per nome si vede anche se esclusa da "Tutti"
     .filter(([category]) => (wanted === undefined ? !(category !== null && hidden.has(category)) : category === wanted))
@@ -670,15 +921,21 @@ export async function magazine(dto: MagazineDto, userId: string, revealHidden = 
       category,
       total: totalOf(list),
       sources: new Set(list.map((r) => r.sourceId)).size,
-      picked: pickForMagazine(list, dto.limit, duplicateKeys, dto.order),
+      picked: pickForMagazine(list, limitOf(category), duplicateKeys, dto.order === 'stories' ? 'recent' : dto.order),
     }))
     .sort((a, b) => inOrder(a.category, b.category));
 
   const picked = drafts.flatMap((d) => d.picked);
-  const items = new Map((await prisma.watchItem.findMany({
+  const items = new Map((picked.length === 0 ? [] : await prisma.watchItem.findMany({
     where: { userId, id: { in: picked.map((r) => r.id) } },
     include: ITEM_SOURCE,
   })).map((i) => [i.id, i]));
+  // Le copertine della prima schermata partono ora: quando il browser le chiede, il download è già avanti
+  const cold = [...items.values()]
+    .filter((item) => !item.imageCheckedAt && !item.image && !knownImage(item.url) && !readPaper(item.paper))
+    .sort((a, b) => b.listedAt.getTime() - a.listedAt.getTime())
+    .slice(0, 12);
+  for (const item of cold) void enqueueCover(item.id, item.url, userId);
   return {
     days: dto.days,
     topics,
@@ -697,6 +954,153 @@ export async function magazine(dto: MagazineDto, userId: string, revealHidden = 
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+// ── In evidenza: storie ────────────────────────────────────────────────────────
+
+type StoryRow = MagazineRow & { url: string; titleIt: string | null; outlet: string };
+const affinityCache = new Map<string, { at: number; bySource: Map<string, number> }>();
+const AFFINITY_TTL_MS = 10 * 60_000;
+
+/** Quanto conta per te una fonte: articoli salvati (180 giorni) e taggati a mano. */
+async function sourceAffinity(userId: string): Promise<Map<string, number>> {
+  const hit = affinityCache.get(userId);
+  if (hit && Date.now() - hit.at < AFFINITY_TTL_MS) return hit.bySource;
+  const rows = await prisma.$queryRaw<{ sourceId: string; n: number }[]>(Prisma.sql`
+    SELECT "sourceId", count(*)::int AS n FROM "WatchItem"
+    WHERE "userId" = ${userId} AND "savedBookmarkId" IS NOT NULL AND "listedAt" > now() - interval '180 days'
+    GROUP BY 1
+    UNION ALL
+    SELECT w."sourceId", count(*)::int FROM "WatchItemTag" t JOIN "WatchItem" w ON w.id = t."itemId"
+    WHERE w."userId" = ${userId}
+    GROUP BY 1`);
+  const bySource = new Map<string, number>();
+  for (const r of rows) bySource.set(r.sourceId, (bySource.get(r.sourceId) ?? 0) + Number(r.n));
+  affinityCache.set(userId, { at: Date.now(), bySource });
+  return bySource;
+}
+
+const STORY_MEMBERS = 12;
+const STORY_MEMBER_IDS = 300;
+
+/**
+ * Rivista "In evidenza": dentro ogni sezione gli articoli che parlano dello stesso fatto diventano
+ * una storia; le storie si ordinano per testate che le riprendono, interesse per le fonti, rarità
+ * e freschezza. items = il capo di ogni storia (come le schede normali), stories = i dettagli.
+ */
+async function magazineStories(ctx: {
+  dto: MagazineDto;
+  userId: string;
+  topics: { category: string | null; total: number; hiddenFromAll: boolean }[];
+  inOrder: (a: string | null, b: string | null) => number;
+  totalOf: (list: MagazineRow[]) => number;
+  eligible: { id: string; name: string; createdAt: Date }[];
+  lists: [string | null, MagazineRow[]][];
+  limitOf: (category: string | null) => number;
+  /** Rivista intera: le storie si formano tra tutte le categorie, e ognuna compare una volta sola. */
+  across: boolean;
+}) {
+  const { dto, userId } = ctx;
+  const now = Date.now();
+  const affinity = await sourceAffinity(userId);
+  const meta = new Map(ctx.eligible.map((s) => [s.id, s]));
+  const signals = {
+    halfLifeH: 8 * dto.days,
+    now,
+    affinity: (id: string) => affinity.get(id) ?? 0,
+    rare: (id: string) => false,
+    isNew: (id: string) => { const s = meta.get(id); return !!s && now - s.createdAt.getTime() < WEEK_MS; },
+  };
+  type Row = StoryRow & { category: string | null };
+  const vol = new Map<string, number>();
+  const toRows = (category: string | null, list: MagazineRow[]): Row[] => (list as StoryRow[]).map((r) => {
+    vol.set(r.sourceId, r.vol);
+    const host = hostOf(r.url);
+    return { ...r, category, outlet: (host.startsWith('news.google.') ? splitOutlet(r.title).outlet : null) || host || r.sourceId };
+  });
+  const rowsBy = ctx.lists.map(([category, list]) => [category, toRows(category, list)] as const);
+  // Con across, una storia va nella categoria dove ha più articoli (a parità, quella che viene prima)
+  const clustered = ctx.across
+    ? clusterStories(rowsBy.flatMap(([, rows]) => rows))
+    : rowsBy.flatMap(([, rows]) => clusterStories(rows));
+  const home = (members: Row[]) => {
+    const n = new Map<string | null, number>();
+    for (const m of members) n.set(m.category, (n.get(m.category) ?? 0) + 1);
+    return [...n].sort((a, b) => b[1] - a[1] || ctx.inOrder(a[0], b[0]))[0][0];
+  };
+  const storiesBy = new Map<string | null, typeof clustered>();
+  for (const st of clustered) {
+    const cat = home(st.members);
+    const list = storiesBy.get(cat);
+    if (list) list.push(st); else storiesBy.set(cat, [st]);
+  }
+  const drafts = ctx.lists.map(([category, list]) => {
+    const scored = (storiesBy.get(category) ?? [])
+      .map((story) => ({ story, ...scoreStory(story, { ...signals, rare: (id) => (vol.get(id) ?? 99) <= 3 }) }))
+      .sort((a, b) => b.score - a.score);
+    // Varietà: una fonte non riempie la sezione di storie di una sola testata
+    const perLead = new Map<string, number>();
+    const picked = scored.filter(({ story }) => {
+      if (story.outlets >= 2) return true;
+      const n = perLead.get(story.lead.sourceId) ?? 0;
+      perLead.set(story.lead.sourceId, n + 1);
+      return n < 2;
+    }).slice(0, ctx.limitOf(category));
+    return { category, total: ctx.totalOf(list), sources: new Set(list.map((r) => r.sourceId)).size, storyCount: scored.length, picked };
+  }).sort((a, b) => ctx.inOrder(a.category, b.category));
+
+  const leadIds = drafts.flatMap((d) => d.picked.map((p) => p.story.lead.id));
+  const items = new Map((leadIds.length === 0 ? [] : await prisma.watchItem.findMany({
+    where: { userId, id: { in: leadIds } },
+    include: ITEM_SOURCE,
+  })).map((i) => [i.id, i]));
+  const cold = [...items.values()]
+    .filter((item) => !item.imageCheckedAt && !item.image && !knownImage(item.url) && !readPaper(item.paper))
+    .slice(0, 12);
+  for (const item of cold) void enqueueCover(item.id, item.url, userId);
+  return {
+    days: dto.days,
+    topics: ctx.topics,
+    sections: drafts.map(({ picked, ...section }) => {
+      const kept = picked.filter((p) => items.has(p.story.lead.id));
+      return {
+        ...section,
+        items: kept.map(({ story }) => {
+          const item = items.get(story.lead.id)!;
+          const known = item.image ?? knownImage(item.url);
+          return { ...flatTags(item), image: publicImage(known), imageCheckedAt: item.imageCheckedAt ?? (known ? item.firstSeenAt : null), weekVolume: story.lead.vol, sourceFresh: story.lead.fresh };
+        }),
+        stories: kept.map(({ story, score, reasons }) => {
+          // Una voce per testata (Google News ripete lo stesso articolo da più ricerche)
+          const seen = new Set<string>([story.lead.outlet.toLowerCase()]);
+          const others = story.members.filter((m) => {
+            const k = m.outlet.toLowerCase();
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          return {
+            leadId: story.lead.id,
+            score: Math.round(score * 100) / 100,
+            outlets: story.outlets,
+            size: story.members.length,
+            reasons: reasons as StoryReason[],
+            newest: story.newest.toISOString(),
+            members: others.slice(0, STORY_MEMBERS).map((m) => ({
+              id: m.id,
+              title: m.title,
+              titleIt: m.titleIt,
+              url: m.url,
+              outlet: m.outlet,
+              source: meta.get(m.sourceId)?.name ?? '',
+              listedAt: m.listedAt.toISOString(),
+            })),
+            memberIds: story.members.slice(0, STORY_MEMBER_IDS).map((m) => m.id),
+          };
+        }),
+      };
+    }),
+  };
+}
 
 /**
  * Articoli della fonte usciti negli ultimi 7 giorni, letti compresi.
@@ -730,19 +1134,73 @@ export async function itemPdf(id: string, userId: string, page: number) {
   return renderPdfPage(paper.pdfUrl, page);
 }
 
+const PDF_LINK_TTL_MS = 2 * 60 * 1000;
+
+/** Nome file sicuro: solo lettere, numeri, punto e trattino. */
+function pdfFileName(paperId: string | undefined, title: string): string {
+  const raw = (paperId || title || 'paper')
+    .normalize('NFKD')
+    .replace(/[^\w.-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_.-]+|[_.-]+$/g, '')
+    .slice(0, 80);
+  const base = raw || 'paper';
+  return base.toLowerCase().endsWith('.pdf') ? base : `${base}.pdf`;
+}
+
+/** Permesso di un paio di minuti. Non scarica il file: lo fa la rotta pubblica. */
+export async function itemPdfLink(id: string, userId: string) {
+  const item = await assertItem(id, userId);
+  const paper = readPaper(item.paper);
+  if (!paper?.pdfUrl) throw new AppError(404, 'Questo elemento non ha un PDF');
+  const token = signPdfFileTicket(config.JWT_SECRET, {
+    userId,
+    itemId: id,
+    exp: Date.now() + PDF_LINK_TTL_MS,
+  });
+  return { url: `/api/v1/watch/items/${encodeURIComponent(id)}/pdf/file?t=${encodeURIComponent(token)}` };
+}
+
+/** Byte del PDF e nome file. Stessa cache dell'anteprima a pagine. */
+export async function itemPdfFile(id: string, userId: string) {
+  const item = await assertItem(id, userId);
+  const paper = readPaper(item.paper);
+  if (!paper?.pdfUrl) throw new AppError(404, 'Questo elemento non ha un PDF');
+  const bytes = await cachedPdf(paper.pdfUrl);
+  return { bytes, name: pdfFileName(paper.id, item.title) };
+}
+
 /**
  * Copertina dell'elemento (og:image della pagina): il worker la cerca la prima volta,
  * poi resta salvata. Anche "non trovata" si ricorda, per non riprovare a ogni apertura.
  */
+/** Una sola ricerca per elemento: la rivista e la richiesta della scheda condividono lo stesso job. */
+async function enqueueCover(id: string, url: string, userId: string) {
+  const jobId = `cover:${id}`;
+  const existing = await watchUserQueue.getJob(jobId);
+  if (existing) {
+    const state = await existing.getState();
+    if (state !== 'failed') return existing;
+    await existing.remove().catch(() => undefined);
+  }
+  try {
+    return await watchUserQueue.add('cover', { type: 'cover', url, userId }, { ...USER_JOB, jobId });
+  } catch {
+    return watchUserQueue.getJob(jobId);
+  }
+}
+
 export async function itemImage(id: string, userId: string) {
   const item = await assertItem(id, userId);
   if (item.imageCheckedAt) return { image: publicImage(item.image) };
   let image = knownImage(item.url);
   if (!image) {
-    const job = await watchUserQueue.add('content', { type: 'content', url: item.url, userId }, USER_JOB);
     try {
-      const raw: { url: string; image?: string } = await job.waitUntilFinished(watchUserQueueEvents, IMAGE_TIMEOUT_MS);
-      image = cleanImageUrl(raw.image, raw.url);
+      const job = await enqueueCover(id, item.url, userId);
+      if (job) {
+        const raw: { url: string; image?: string } = await job.waitUntilFinished(watchUserQueueEvents, IMAGE_TIMEOUT_MS);
+        image = cleanImageUrl(raw.image, raw.url);
+      }
     } catch { /* pagina non raggiungibile: resta senza copertina */ }
   }
   await prisma.watchItem.update({ where: { id }, data: { image, imageCheckedAt: new Date() } });
@@ -761,8 +1219,10 @@ export async function saveTitleTranslations(userId: string, pairs: TitleTranslat
 
 /** Un elemento dell'utente (per il viewer remoto, che apre il suo indirizzo). */
 export async function getItem(id: string, userId: string) {
-  const item = await assertItem(id, userId);
-  return { id: item.id, url: item.url, title: item.title, sourceId: item.sourceId };
+  await assertItem(id, userId);
+  // L'aggiornamento completo (fonte e tag): serve all'anteprima aperta dall'indirizzo
+  const item = await prisma.watchItem.findUniqueOrThrow({ where: { id }, include: ITEM_SOURCE });
+  return flatTags(item);
 }
 
 /**
@@ -772,6 +1232,16 @@ export async function getItem(id: string, userId: string) {
  * ne condividono. Cercare un solo soggetto era troppo largo (un concetto generico pesca tutto)
  * o troppo stretto (una forma rara pesca zero): qui conta la sovrapposizione.
  */
+/** Elementi in archivio (stima di Postgres, per il peso delle parole rare); in memoria un'ora. */
+let itemCountCache: { n: number; at: number } | null = null;
+async function itemCount(): Promise<number> {
+  if (itemCountCache && Date.now() - itemCountCache.at < 3600_000) return itemCountCache.n;
+  const [r] = await prisma.$queryRaw<{ n: number }[]>`SELECT reltuples::float8 AS n FROM pg_class WHERE relname = 'WatchItem'`;
+  const n = Math.max(1000, Number(r?.n) || 0);
+  itemCountCache = { n, at: Date.now() };
+  return n;
+}
+
 export async function similarItems(
   id: string,
   dto: { page: number; limit: number },
@@ -792,25 +1262,21 @@ export async function similarItems(
   };
   if (!concepts.length) return { data: [], meta };
 
-  // Quanti concetti dell'articolo compaiono in ciascun altro aggiornamento (titolo, traduzione,
-  // URL, abstract e autori dei paper). Stessa espressione dell'indice trgm e di findMatches.
+  // Per ogni concetto: 2 = nel titolo (o nella traduzione), 1 = solo in URL/abstract/autori, 0 = assente.
+  // hay è la stessa espressione dell'indice trgm e di findMatches.
   const hay = Prisma.sql`(i.title || ' ' || coalesce(i."titleIt", '') || ' ' || i.url || ' ' || coalesce(i.paper->>'abstract', '') || ' ' || coalesce(i.paper->>'authorsLine', ''))`;
-  const perConcept = concepts.map((forms) => Prisma.sql`(CASE WHEN ${hay} ~* ${anyOf(forms)} THEN 1 ELSE 0 END)`);
-  const shared = Prisma.join(perConcept, ' + ');
+  const head = Prisma.sql`(i.title || ' ' || coalesce(i."titleIt", ''))`;
+  const hits = Prisma.join(concepts.map((forms) => Prisma.sql`(CASE WHEN ${head} ~* ${anyOf(forms)} THEN 2 WHEN ${hay} ~* ${anyOf(forms)} THEN 1 ELSE 0 END)`), ', ');
   const anyPattern = concepts.map(anyOf).join('|');
-  const rows = await prisma.$queryRaw<{ id: string; shared: number }[]>(Prisma.sql`
-    SELECT i.id, (${shared}) AS shared
+  const rows = await prisma.$queryRaw<{ id: string; hits: number[] }[]>(Prisma.sql`
+    SELECT i.id, ARRAY[${hits}]::int[] AS hits
     FROM "WatchItem" i
     WHERE i."userId" = ${userId} AND i."isHidden" = false AND i.id <> ${item.id}
       AND ${hay} ~* ${anyPattern}
     ORDER BY i."listedAt" DESC
-    LIMIT 5000`);
+    LIMIT 20000`);
 
-  // Simile = condivide il tema, non una sola parola: con due o più concetti ne servono almeno due
-  const floor = concepts.length >= 2 ? 2 : 1;
-  const scored = rows
-    .map((r) => ({ id: String(r.id), shared: Number(r.shared) }))
-    .filter((r) => r.shared >= floor);
+  const scored = scoreSimilar(rows.map((r) => ({ id: String(r.id), hits: r.hits.map(Number) })), concepts.length, await itemCount());
   if (scored.length === 0) return { data: [], meta };
 
   // Solo gli aggiornamenti visibili (fonti spente, categorie escluse e sezioni nascoste fuori)
@@ -818,14 +1284,14 @@ export async function similarItems(
   const visible = new Set(
     (await prisma.watchItem.findMany({ where: { ...base, id: { in: scored.map((s) => s.id) } }, select: { id: true } })).map((r) => r.id),
   );
-  // Ordine: più concetti condivisi prima; a parità resta il più recente (SQL già per listedAt desc, sort stabile)
-  const ordered = scored.filter((s) => visible.has(s.id)).sort((a, b) => b.shared - a.shared);
+  // Ordine: punteggio (concetti rari, nel titolo); a parità il più recente (sort stabile)
+  const ordered = scored.filter((s) => visible.has(s.id));
   // Via i doppioni: la stessa notizia arriva da più fonti/locali (Google News) con titolo identico
   const titleById = new Map(
     (await prisma.watchItem.findMany({ where: { id: { in: ordered.map((s) => s.id) } }, select: { id: true, title: true } }))
-      .map((r) => [r.id, r.title.toLowerCase().replace(/\s+/g, ' ').trim()]),
+      .map((r) => [r.id, splitOutlet(r.title).text.toLowerCase().replace(/\s+/g, ' ').trim()]),
   );
-  const seenTitle = new Set<string>();
+  const seenTitle = new Set<string>([splitOutlet(item.title).text.toLowerCase().replace(/\s+/g, ' ').trim()]);
   const kept = ordered.filter((s) => {
     const t = titleById.get(s.id);
     if (!t) return true;
@@ -844,6 +1310,12 @@ export async function similarItems(
 export async function updateItem(id: string, dto: UpdateItemDto, userId: string) {
   await assertItem(id, userId);
   return prisma.watchItem.update({ where: { id }, data: dto });
+}
+
+/** Segna letti (o non letti) gli elementi indicati, solo quelli dell'utente. */
+export async function markItemsRead(ids: string[], isRead: boolean, userId: string) {
+  const { count } = await prisma.watchItem.updateMany({ where: { userId, id: { in: ids }, isRead: !isRead }, data: { isRead } });
+  return { updated: count };
 }
 
 export async function markAllRead(userId: string, filter: ReadAllDto = {}, revealHidden = false) {
@@ -945,6 +1417,404 @@ async function savePlacement(sourceId: string, userId: string) {
  * Salva l'elemento come segnalibro, nella cartella della categoria della fonte e figlio del
  * segnalibro del sito; se l'URL è già tra i segnalibri lo collega, completando solo cartella e padre mancanti.
  */
+const PAPER_SECTION = 12;
+const PAPER_TOPIC = 300;
+
+/**
+ * Pagina Paper come la Rivista: una sezione per categoria, nell'ordine scelto dall'utente, con i
+ * paper non letti (uno per id arXiv). In ogni sezione prima quelli "Per te", poi i più recenti.
+ * Nella pagina intera ogni categoria mostra le schede scelte in «Configura» (allLimit).
+ */
+export async function paperSections(days: number, userId: string, revealHidden = false, category?: string) {
+  const cachedSources = magSourceCache.get(userId);
+  const [all, hidden, off, secret] = await Promise.all([
+    cachedSources && Date.now() - cachedSources.at < MAG_SOURCE_TTL_MS
+      ? Promise.resolve(cachedSources.rows)
+      : magazineSourceRows(userId).then((rows) => {
+          magSourceCache.set(userId, { at: Date.now(), rows });
+          return rows;
+        }),
+    hiddenCategories(userId),
+    hiddenKinds(userId),
+    hiddenSectionNames(userId),
+  ]);
+  const [categories, allLimits] = await Promise.all([resolveCategories(userId, all), categoryAllLimits(userId)]);
+  const eligible = all.filter((s) => s.isActive
+    && !isTypeOff(off, sourceType(s), categories.get(s.id) ?? null)
+    && (revealHidden || !isInHiddenSection(categories.get(s.id), secret)));
+  const eligibleIds = new Set(eligible.map((s) => s.id));
+  const excluded = all.filter((s) => !eligibleIds.has(s.id)).map((s) => s.id).sort();
+  const pool = await paperPool(userId, days, excluded, revealHidden ? [] : [...secret], revealHidden);
+  // Il pool resta in memoria qualche minuto: lo stato "letto" si rilegge ogni volta
+  const memberIds = pool.papers.flatMap((p) => p.memberIds);
+  const readNow = new Set(memberIds.length === 0 ? [] : (await prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+    SELECT id FROM "WatchItem" WHERE id = ANY(${memberIds}::text[]) AND "isRead"`)).map((r) => r.id));
+  const papers = pool.papers.filter((p) => eligibleIds.has(p.sourceId));
+  const unread = papers.filter((p) => !p.memberIds.some((id) => readNow.has(id)));
+
+  const catOf = (sourceId: string) => categories.get(sourceId) ?? null;
+  const order = new Map<string | null, number>();
+  for (const s of eligible) {
+    const cat = categories.get(s.id) ?? null;
+    order.set(cat, Math.min(order.get(cat) ?? Infinity, s.position));
+  }
+  const inOrder = (a: string | null, b: string | null) => (a === null ? 1 : 0) - (b === null ? 1 : 0)
+    || (order.get(a) ?? 0) - (order.get(b) ?? 0)
+    || (a ?? '').localeCompare(b ?? '', 'it');
+  const byCat = new Map<string | null, typeof unread>();
+  for (const p of unread) {
+    const c = catOf(p.sourceId);
+    const list = byCat.get(c);
+    if (list) list.push(p); else byCat.set(c, [p]);
+  }
+  // Argomenti: le categorie che hanno paper nel periodo (anche già letti)
+  const withPapers = new Set(papers.map((p) => catOf(p.sourceId)));
+  const topics = [...withPapers].sort(inOrder).map((c) => ({
+    category: c,
+    total: byCat.get(c)?.length ?? 0,
+    hiddenFromAll: c !== null && hidden.has(c),
+    allLimit: c !== null ? allLimits.get(c) ?? null : null,
+  }));
+  const wanted = category === undefined ? undefined : category === '-' ? null : category;
+  const drafts = [...byCat]
+    .filter(([c]) => (wanted === undefined ? !(c !== null && hidden.has(c)) : c === wanted))
+    .sort((a, b) => inOrder(a[0], b[0]))
+    .map(([c, list]) => {
+      const sorted = [...list].sort((a, b) => (b.score > 0 ? 1 : 0) - (a.score > 0 ? 1 : 0) || b.score - a.score || b.listedAt.getTime() - a.listedAt.getTime());
+      const limit = wanted === undefined ? (c !== null ? allLimits.get(c) ?? PAPER_SECTION : PAPER_SECTION) : PAPER_TOPIC;
+      return { category: c, total: list.length, picks: list.filter((p) => p.score > 0).length, shown: sorted.slice(0, limit) };
+    });
+  const ids = drafts.flatMap((d) => d.shown.map((p) => p.id));
+  const sourceName = new Map(all.map((s) => [s.id, s.name]));
+  const rows = ids.length === 0 ? [] : await prisma.watchItem.findMany({
+    where: { userId, id: { in: ids } },
+    select: { id: true, url: true, title: true, titleIt: true, listedAt: true, isRead: true, savedBookmarkId: true, paper: true, source: { select: { id: true, name: true } } },
+  });
+  const full = new Map(rows.map((r) => [r.id, r]));
+  // Fonti con paper da leggere (nella categoria aperta, o in tutte), per le pillole delle fonti
+  const perSource = new Map<string, number>();
+  for (const p of unread) if (wanted === undefined || catOf(p.sourceId) === wanted) perSource.set(p.sourceId, (perSource.get(p.sourceId) ?? 0) + 1);
+  return {
+    days,
+    profile: pool.profile,
+    topics,
+    sources: [...perSource].map(([id, count]) => ({ id, name: sourceName.get(id) ?? '', category: catOf(id), count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'it')),
+    sections: drafts.map((d) => ({
+      category: d.category,
+      total: d.total,
+      picks: d.picks,
+      items: d.shown.flatMap((p) => {
+        const r = full.get(p.id);
+        const paper = r ? readPaper(r.paper) : null;
+        if (!r || !paper) return [];
+        return [{
+          id: r.id,
+          url: r.url,
+          title: r.title,
+          titleIt: r.titleIt,
+          listedAt: r.listedAt.toISOString(),
+          isRead: false,
+          savedBookmarkId: r.savedBookmarkId,
+          source: r.source,
+          category: d.category,
+          paper: {
+            source: paper.source,
+            ...(paper.id ? { id: paper.id } : {}),
+            authors: paper.authors,
+            categories: paper.categories,
+            abstract: paper.abstract,
+            ...(paper.pdfUrl ? { pdfUrl: paper.pdfUrl } : {}),
+          },
+          score: p.score,
+          terms: p.terms,
+          refs: p.refs,
+          lists: p.memberSources.map((id) => sourceName.get(id) ?? '').filter(Boolean),
+          memberIds: p.memberIds,
+        }];
+      }),
+    })),
+  };
+}
+
+// ── Cerca simili sul web ──────────────────────────────────────────────────────
+
+/** Siti già seguiti (fonti) e già nei preferiti, per dominio registrato. */
+async function knownSites(userId: string) {
+  const [sources, bookmarks] = await Promise.all([
+    prisma.watchSource.findMany({ where: { userId }, select: { url: true, feedUrl: true } }),
+    prisma.bookmark.findMany({ where: { userId, deletedAt: null }, select: { url: true } }),
+  ]);
+  const followed = new Set(sources.flatMap((s) => [s.url, s.feedUrl ?? '']).map((u) => registeredDomain(siteOf(u))).filter(Boolean));
+  const saved = new Set(bookmarks.map((b) => registeredDomain(siteOf(b.url))).filter(Boolean));
+  return (url: string): 'source' | 'bookmark' | null => {
+    const d = registeredDomain(siteOf(url));
+    return followed.has(d) ? 'source' : saved.has(d) ? 'bookmark' : null;
+  };
+}
+
+/** Siti da seguire sull'argomento dell'articolo, suggeriti da DeepSeek. */
+export async function webSimilarSites(id: string, userId: string) {
+  const item = await assertItem(id, userId);
+  const category = (await resolveCategories(userId)).get(item.sourceId) ?? null;
+  const paper = readPaper(item.paper);
+  let sites;
+  try {
+    sites = await suggestSites({ title: item.title, titleIt: item.titleIt, text: paper?.abstract ?? item.summaryBrief, category });
+  } catch (err) {
+    console.error(`[web-similar] siti non disponibili: ${(err as Error).message}`);
+    throw new AppError(502, 'DeepSeek non ha risposto: riprova tra poco');
+  }
+  const known = await knownSites(userId);
+  const own = registeredDomain(siteOf(item.url));
+  return {
+    category,
+    data: sites
+      .filter((s) => registeredDomain(siteOf(s.url)) !== own || known(s.url) === null)
+      .map((s) => ({ ...s, site: siteOf(s.url), known: known(s.url) }))
+      .sort((a, b) => (a.known ? 1 : 0) - (b.known ? 1 : 0)),
+  };
+}
+
+/** Articoli recenti sul web sullo stesso fatto (SearXNG), cercando il titolo senza la testata. */
+export async function webSimilarArticles(id: string, userId: string) {
+  const item = await assertItem(id, userId);
+  const query = splitOutlet(item.title).text;
+  let results;
+  try {
+    results = await searchWeb(query);
+  } catch (err) {
+    console.error(`[web-similar] ricerca non riuscita: ${(err as Error).message}`);
+    throw new AppError(502, 'Ricerca sul web non disponibile');
+  }
+  const known = await knownSites(userId);
+  const self = item.url.replace(/[?#].*$/, '').replace(/\/$/, '');
+  const ownTitle = query.toLowerCase();
+  const found = results
+    .filter((r) => r.url.replace(/[?#].*$/, '').replace(/\/$/, '') !== self)
+    .slice(0, 25);
+  // Il motore restituisce anche pagine che hanno solo qualche parola in comune: DeepSeek tiene
+  // quelle sullo stesso fatto o sullo stesso tema specifico. Se non risponde, restano tutte.
+  const paper = readPaper(item.paper);
+  const judged = await judgeSimilar(
+    { title: query, titleIt: item.titleIt, text: paper?.abstract ?? item.summaryBrief },
+    found.map((r) => `${r.title}${r.snippet ? ` — ${r.snippet.slice(0, 160)}` : ''}`),
+  );
+  const kept = found
+    .map((r, i) => ({ ...r, relation: judged ? judged.get(i) ?? null : null, i }))
+    .filter((r) => !judged || r.relation)
+    // Prima lo stesso fatto, poi lo stesso tema; a parità l'ordine del motore
+    .sort((a, b) => (a.relation === b.relation ? a.i - b.i : a.relation === 'fatto' ? -1 : b.relation === 'fatto' ? 1 : 0))
+    .slice(0, 15);
+  const titlesIt = await translateTitles(kept.map((r) => r.title));
+  return {
+    query,
+    judged: !!judged,
+    data: kept.map(({ i: _i, ...r }, k) => ({
+      ...r,
+      titleIt: titlesIt[k] && titlesIt[k]!.toLowerCase() !== ownTitle ? titlesIt[k] : null,
+      known: known(r.url),
+    })),
+  };
+}
+
+/** Il sito risponde e ha un feed? (per sapere se si può seguire con un clic) */
+export async function webSiteCheck(url: string) {
+  if (!publicUrl(url)) throw new AppError(400, 'Indirizzo non valido');
+  const check = await checkSite(url);
+  const it = await translateTitles(check.latest.map((a) => a.title));
+  return { ...check, latest: check.latest.map((a, i) => ({ ...a, titleIt: it[i] })) };
+}
+
+/**
+ * Segui un sito trovato: il sito va nei preferiti (cartella della categoria dell'articolo di
+ * partenza), la pagina trovata come suo figlio, e diventa una fonte degli aggiornamenti.
+ * La fonte usa il feed del sito; senza feed, il worker cerca un feed o un'area da seguire.
+ */
+export async function webFollow(dto: { itemId: string; url: string; name?: string; pageTitle?: string; feedUrl?: string }, userId: string) {
+  const item = await assertItem(dto.itemId, userId);
+  const target = publicUrl(dto.url);
+  if (!target) throw new AppError(400, 'Indirizzo non valido');
+  // Una sezione (es. /category/naval-news/) resta tale; un articolo porta alla home del sito
+  const isArticle = !!dto.pageTitle;
+  const siteUrl = isArticle ? `${target.origin}/` : target.href;
+  const name = (dto.name?.trim() || siteOf(siteUrl)).slice(0, 200);
+  const category = (await resolveCategories(userId)).get(item.sourceId) ?? null;
+  const folder = category
+    ? await prisma.folder.findFirst({ where: { userId, name: category }, orderBy: [{ parentId: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }] })
+      ?? await prisma.folder.create({ data: { userId, name: category } })
+    : null;
+
+  const saveBookmark = async (url: string, title: string) => {
+    try {
+      return await createBookmark({ url, title, tags: [], ...(folder && { folderId: folder.id }) }, userId);
+    } catch (err) {
+      if (!(err instanceof AppError) || err.statusCode !== 409) throw err;
+      const existing = await prisma.bookmark.findUnique({ where: { urlHash_userId: { urlHash: normalizeAndHash(url).hash, userId } } });
+      if (!existing) throw err;
+      if (existing.deletedAt) return prisma.bookmark.update({ where: { id: existing.id }, data: { deletedAt: null, ...(folder && { folderId: folder.id }) } });
+      return existing;
+    }
+  };
+  const siteBookmark = await saveBookmark(siteUrl, name);
+  if (isArticle && dto.pageTitle) {
+    const page = await saveBookmark(target.href, dto.pageTitle.slice(0, 500));
+    if (page.id !== siteBookmark.id && !page.parentId) await prisma.bookmark.update({ where: { id: page.id }, data: { parentId: siteBookmark.id } });
+  }
+
+  // Già una fonte per questo indirizzo o questo feed: basta il preferito
+  const existing = await prisma.watchSource.findFirst({
+    where: { userId, OR: [{ url: siteUrl }, ...(dto.feedUrl ? [{ feedUrl: dto.feedUrl }] : [])] },
+    select: { id: true, name: true },
+  });
+  if (existing) return { source: existing, created: false, bookmarkId: siteBookmark.id, folder: folder?.name ?? null };
+
+  let feedUrl = dto.feedUrl && publicUrl(dto.feedUrl) ? dto.feedUrl : (await checkSite(siteUrl)).feedUrl;
+  let selector: string | undefined;
+  if (!feedUrl) {
+    // Il worker apre la pagina come un browser: trova feed nascosti o un'area di articoli
+    const found = await preview({ url: siteUrl } as PreviewDto, userId).catch(() => null) as { feeds?: { url: string }[]; areas?: { selector: string; isNavigation: boolean; itemCount: number }[] } | null;
+    feedUrl = found?.feeds?.[0]?.url ?? null;
+    if (!feedUrl) selector = found?.areas?.find((a) => !a.isNavigation && a.itemCount >= 3)?.selector;
+  }
+  if (!feedUrl && !selector) {
+    throw new AppError(422, `${name} è nei preferiti, ma non trovo un feed o un elenco di articoli da seguire: aggiungi la fonte dalla Lista`);
+  }
+  const source = await createSource(createSourceSchema.parse({
+    name,
+    url: siteUrl,
+    ...(feedUrl ? { feedUrl } : { selector }),
+    bookmarkId: siteBookmark.id,
+  }), userId);
+  return { source: { id: source.id, name: source.name }, created: true, bookmarkId: siteBookmark.id, folder: folder?.name ?? null };
+}
+
+// ── Pro e contro (DeepSeek, su richiesta) ───────────────────────────────────
+
+const PROCON_TTL_S = 30 * 24 * 3600;
+
+export async function itemProCon(id: string, userId: string, dto: SummaryDto): Promise<ProCon & { cached: boolean }> {
+  const item = await assertItem(id, userId);
+  const key = `watch:procon:v1:${id}`;
+  if (!dto.force) {
+    const cached = await redis.get(key).catch(() => null);
+    if (cached) return { ...(JSON.parse(cached) as ProCon), cached: true };
+  }
+  const paper = readPaper(item.paper);
+  const html = dto.html ?? (paper ? paperAsHtml(paper.abstract) : (await itemContent(id, userId)).html);
+  const text = plainText(html);
+  if (text.length < 80) throw new AppError(422, 'Testo troppo breve per un\'analisi');
+  let out: ProCon;
+  try {
+    out = await askProCon(item.title, text);
+  } catch (err) {
+    console.error(`[procon] ${(err as Error).message}`);
+    throw new AppError(502, 'DeepSeek non ha risposto: riprova tra poco');
+  }
+  await redis.set(key, JSON.stringify(out), 'EX', PROCON_TTL_S).catch(() => undefined);
+  return { ...out, cached: false };
+}
+
+/** Articoli sul web con la posizione opposta: la ricerca suggerita da DeepSeek, poi il suo filtro. */
+export async function itemProConWeb(id: string, userId: string) {
+  const item = await assertItem(id, userId);
+  const cached = await redis.get(`watch:procon:v1:${id}`).catch(() => null);
+  if (!cached) throw new AppError(409, 'Prima chiedi i pro e contro');
+  const pc = JSON.parse(cached) as ProCon;
+  const query = pc.counterQuery || splitOutlet(item.title).text;
+  let results;
+  try {
+    results = (await searchWeb(query)).slice(0, 25);
+  } catch {
+    throw new AppError(502, 'Ricerca sul web non disponibile');
+  }
+  const judged = await judgeOpposing(
+    { title: item.title, thesis: pc.thesis },
+    results.map((r) => `${r.title}${r.snippet ? ` — ${r.snippet.slice(0, 180)}` : ''}`),
+  );
+  const kept = results
+    .map((r, i) => ({ ...r, stance: judged ? judged.get(i) ?? null : null }))
+    .filter((r) => !judged || r.stance)
+    .slice(0, 10);
+  const it = await translateTitles(kept.map((r) => r.title));
+  return { query, judged: !!judged, data: kept.map((r, i) => ({ ...r, titleIt: it[i] })) };
+}
+
+/** Paper "Per te": vicini ai tuoi interessi o segnalati da altre fonti. Nessun modello. */
+export async function papersPicks(days: number, userId: string, revealHidden = false) {
+  const [hidden, names] = await Promise.all([hiddenSourceIds(userId, revealHidden), revealHidden ? Promise.resolve(new Set<string>()) : hiddenSectionNames(userId)]);
+  return loadPaperPicks(userId, days, hidden, [...names], revealHidden);
+}
+
+export async function papersShelf(days: number, userId: string, revealHidden = false, category?: string, sourceId?: string, q?: string, qAlt?: string) {
+  const [hidden, categories] = await Promise.all([
+    hiddenSourceIds(userId, revealHidden),
+    resolveCategories(userId),
+  ]);
+  const hiddenSet = new Set(hidden);
+  const filtering = category !== undefined;
+  const wanted = category === '-' ? null : category;
+  let sourceIds: string[] | null = filtering
+    ? [...categories.entries()].flatMap(([id, name]) => (!hiddenSet.has(id) && name === wanted ? [id] : []))
+    : null;
+  if (sourceId) {
+    const inCategory = sourceIds === null || sourceIds.includes(sourceId);
+    sourceIds = inCategory && !hiddenSet.has(sourceId) ? [sourceId] : [];
+  }
+  const key = `${filtering ? category ?? '' : ''}|${sourceId ?? ''}|${q ?? ''}|${qAlt ?? ''}`;
+  let counts: { sourceId: string; count: number }[];
+  let shelf: Awaited<ReturnType<typeof loadPaperShelf>>;
+  if (q) {
+    const hits = await matchPapers(userId, days, hidden, revealHidden, q, qAlt);
+    const scope = sourceIds ? new Set(sourceIds) : null;
+    const inScope = scope ? hits.filter((hit) => scope.has(hit.sourceId)) : hits;
+    const tallyHits = new Map<string, number>();
+    for (const hit of hits) tallyHits.set(hit.sourceId, (tallyHits.get(hit.sourceId) ?? 0) + 1);
+    counts = [...tallyHits.entries()].map(([id, count]) => ({ sourceId: id, count }));
+    const ids = [...inScope]
+      .sort((a, b) => b.listedAt.getTime() - a.listedAt.getTime() || b.id.localeCompare(a.id))
+      .slice(0, 300)
+      .map((hit) => hit.id);
+    const loaded = await loadPaperShelf(userId, days, hidden, revealHidden, key, null, ids);
+    shelf = { ...loaded, capped: inScope.length >= 300 };
+  } else {
+    [shelf, counts] = await Promise.all([
+      loadPaperShelf(userId, days, hidden, revealHidden, key, sourceIds),
+      paperSourceCounts(userId, days, String(hidden.length), revealHidden),
+    ]);
+  }
+  const tally = new Map<string | null, number>();
+  for (const row of counts) {
+    if (hiddenSet.has(row.sourceId)) continue;
+    const name = categories.get(row.sourceId) ?? null;
+    tally.set(name, (tally.get(name) ?? 0) + row.count);
+  }
+  const facets = [...tally.entries()]
+    .filter(([, count]) => count > 0)
+    .map(([name, count]) => ({ category: name, count }))
+    .sort((a, b) => b.count - a.count || (a.category ?? '').localeCompare(b.category ?? '', 'it'));
+  const visible = counts.filter((row) => !hiddenSet.has(row.sourceId) && row.count > 0);
+  const nameRows = visible.length === 0 ? [] : await prisma.watchSource.findMany({
+    where: { userId, id: { in: visible.map((row) => row.sourceId) } },
+    select: { id: true, name: true },
+  });
+  const nameOf = new Map(nameRows.map((row) => [row.id, row.name]));
+  const sources = visible.flatMap((row) => {
+    const name = nameOf.get(row.sourceId);
+    if (!name) return [];
+    return [{ id: row.sourceId, name, category: categories.get(row.sourceId) ?? null, count: row.count }];
+  }).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'it'));
+  return {
+    ...shelf,
+    categories: facets,
+    sources,
+    data: shelf.data.map((item) => ({
+      ...item,
+      category: categories.get(item.source.id) ?? null,
+    })),
+  };
+}
+
 export async function saveAsBookmark(id: string, userId: string) {
   const item = await assertItem(id, userId);
   const { parentId, folderId } = await savePlacement(item.sourceId, userId);
@@ -969,6 +1839,7 @@ export async function saveAsBookmark(id: string, userId: string) {
     select: { folder: { select: { id: true, name: true } }, parent: { select: { id: true, title: true } } },
   });
   const updated = await prisma.watchItem.update({ where: { id }, data: { savedBookmarkId: bookmark.id, isRead: true } });
+  await rememberPaperTaste(userId, item.paper);
   return { ...updated, savedFolder: saved.folder, savedParent: saved.parent };
 }
 

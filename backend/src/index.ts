@@ -14,6 +14,8 @@ import { notificationsRouter } from './modules/notifications/notifications.route
 import { agentRouter, extensionRouter } from './modules/extension/extension.router';
 import { appNotificationsRouter, internalRouter } from './modules/app-notifications/app-notifications.router';
 import { ONION_IMAGE_PATH, OnionImageError, fetchOnionImage, validSignature } from './lib/onion-image';
+import { readPdfFileTicket } from './modules/watch/pdf-ticket';
+import { itemPdfFile } from './modules/watch/watch.service';
 
 const app = express();
 
@@ -61,6 +63,29 @@ app.get(ONION_IMAGE_PATH, async (req, res) => {
     res.set('Cache-Control', 'private, max-age=600');
     res.status(err instanceof OnionImageError ? 404 : 502).end();
   }
+});
+
+// Scarico del PDF: l'iframe del telefono non manda il JWT. Vale un permesso breve firmato.
+// application/octet-stream: su Android un PDF (anche con attachment) si apre nel visualizzatore.
+app.get('/api/v1/watch/items/:id/pdf/file', async (req, res, next) => {
+  const token = typeof req.query.t === 'string' ? req.query.t : '';
+  const ticket = readPdfFileTicket(config.JWT_SECRET, token, req.params.id);
+  if (!ticket) {
+    res.status(403).json({ error: 'Il collegamento di scarico è scaduto. Riprova.' });
+    return;
+  }
+  try {
+    const { bytes, name } = await itemPdfFile(req.params.id, ticket.userId);
+    res.set({
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${name}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      'Content-Length': String(bytes.length),
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'",
+    });
+    res.end(bytes);
+  } catch (err) { next(err); }
 });
 
 // Tutto ciò che segue richiede un JWT valido

@@ -105,6 +105,14 @@ async function loadPdf(pdfUrl: string, pdfPath: string): Promise<Buffer> {
   return job;
 }
 
+/** Il PDF in cache (la stessa dell'anteprima a pagine). Lo scarica solo se manca o è vecchio. */
+export async function cachedPdf(pdfUrl: string): Promise<Buffer> {
+  await assertPublicHttps(pdfUrl);
+  const hash = createHash('sha256').update(pdfUrl).digest('hex');
+  await mkdir(dir, { recursive: true });
+  return loadPdf(pdfUrl, path.join(dir, `${hash}.pdf`));
+}
+
 function ensureCanvas() {
   const g = globalThis as { DOMMatrix?: unknown; Path2D?: unknown };
   if (!g.DOMMatrix) g.DOMMatrix = DOMMatrix;

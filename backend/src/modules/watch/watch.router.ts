@@ -10,12 +10,18 @@ import {
   listItemsSchema,
   similarSchema,
   magazineSchema,
+  papersSchema,
   previewSchema,
   readAllSchema,
+  readManySchema,
   renameCategorySchema,
   deleteCategorySchema,
   categoryHiddenSchema,
   reorderSourcesSchema,
+  reorderCategoriesSchema,
+  webCheckSchema,
+  webFollowSchema,
+  categoryAllLimitSchema,
   saveCredentialSchema,
   titleTranslationsSchema,
   summarySchema,
@@ -88,6 +94,13 @@ watchRouter.put('/sources/order', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// Ordine delle categorie: Lista, Rivista e Panoramica
+watchRouter.put('/categories/order', async (req, res, next) => {
+  try {
+    res.json(await service.reorderCategories(reorderCategoriesSchema.parse(req.body).names, req.user.id));
+  } catch (err) { next(err); }
+});
+
 watchRouter.post('/categories/rename', async (req, res, next) => {
   try {
     const { from, to } = renameCategorySchema.parse(req.body);
@@ -113,6 +126,14 @@ watchRouter.get('/hidden-kinds', async (req, res, next) => {
 watchRouter.put('/hidden-kinds', async (req, res, next) => {
   try {
     res.json(await service.setHiddenKinds(hiddenKindsSchema.parse(req.body).kinds, req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Schede della categoria in «Tutti» (null = predefinito)
+watchRouter.put('/categories/all-limit', async (req, res, next) => {
+  try {
+    const { name, limit } = categoryAllLimitSchema.parse(req.body);
+    res.json(await service.setCategoryAllLimit(name, limit, req.user.id));
   } catch (err) { next(err); }
 });
 
@@ -176,10 +197,45 @@ watchRouter.get('/magazine', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// Paper per categoria, come la Rivista: non letti, prima quelli "Per te"
+watchRouter.get('/papers/sections', async (req, res, next) => {
+  try {
+    const query = papersSchema.parse(req.query);
+    const [body, mustReadSources] = await Promise.all([service.paperSections(query.days, req.user.id, reveal(req), query.category), service.mustReadSourceIds(req.user.id)]);
+    res.json({ ...body, mustReadSources });
+  } catch (err) { next(err); }
+});
+
+// Paper "Per te": prima di /papers per chiarezza; i 10 più vicini ai tuoi interessi
+watchRouter.get('/papers/picks', async (req, res, next) => {
+  try {
+    res.json(await service.papersPicks(papersSchema.parse(req.query).days, req.user.id, reveal(req)));
+  } catch (err) { next(err); }
+});
+
+// Paper del periodo: abstract del feed, i salvati fanno salire autore e tema. Nessun modello.
+watchRouter.get('/papers', async (req, res, next) => {
+  try {
+    const papersQuery = papersSchema.parse(req.query);
+    const [body, mustReadSources] = await Promise.all([
+      service.papersShelf(papersQuery.days, req.user.id, reveal(req), papersQuery.category, papersQuery.source, papersQuery.q, papersQuery.qAlt),
+      service.mustReadSourceIds(req.user.id),
+    ]);
+    res.json({ ...body, mustReadSources });
+  } catch (err) { next(err); }
+});
+
 // Stato dell'AI (DeepSeek): tipo, modello e credito residuo
 watchRouter.get('/ai-status', async (_req, res, next) => {
   try {
     res.json(await getAiStatus());
+  } catch (err) { next(err); }
+});
+
+// Permesso breve per scaricare il file. Non scarica il PDF: lo fa la rotta pubblica.
+watchRouter.get('/items/:id/pdf/link', async (req, res, next) => {
+  try {
+    res.json(await service.itemPdfLink(req.params.id, req.user.id));
   } catch (err) { next(err); }
 });
 
@@ -210,6 +266,14 @@ watchRouter.get('/items/:id/image', async (req, res, next) => {
 watchRouter.put('/items/title-translations', async (req, res, next) => {
   try {
     res.json(await service.saveTitleTranslations(req.user.id, titleTranslationsSchema.parse(req.body).pairs));
+  } catch (err) { next(err); }
+});
+
+// Segna letti (o non letti) più elementi insieme: una storia della rivista e tutte le sue versioni
+watchRouter.post('/items/read-many', async (req, res, next) => {
+  try {
+    const { ids, isRead } = readManySchema.parse(req.body);
+    res.json(await service.markItemsRead(ids, isRead, req.user.id));
   } catch (err) { next(err); }
 });
 
@@ -271,6 +335,44 @@ watchRouter.get('/items/:id/content', async (req, res, next) => {
 });
 
 // "Cerca simili": gli altri aggiornamenti sullo stesso tema, ordinati per soggetti condivisi
+// Pro e contro dell'articolo (DeepSeek) e articoli con la posizione opposta (SearXNG + DeepSeek)
+watchRouter.post('/items/:id/procon', async (req, res, next) => {
+  try {
+    res.json(await service.itemProCon(req.params.id, req.user.id, summarySchema.parse(req.body ?? {})));
+  } catch (err) { next(err); }
+});
+
+watchRouter.get('/items/:id/procon/web', async (req, res, next) => {
+  try {
+    res.json(await service.itemProConWeb(req.params.id, req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca simili sul web: siti da seguire (DeepSeek) e articoli recenti (SearXNG)
+watchRouter.get('/items/:id/web-sites', async (req, res, next) => {
+  try {
+    res.json(await service.webSimilarSites(req.params.id, req.user.id));
+  } catch (err) { next(err); }
+});
+
+watchRouter.get('/items/:id/web-articles', async (req, res, next) => {
+  try {
+    res.json(await service.webSimilarArticles(req.params.id, req.user.id));
+  } catch (err) { next(err); }
+});
+
+watchRouter.get('/web/check', async (req, res, next) => {
+  try {
+    res.json(await service.webSiteCheck(webCheckSchema.parse(req.query).url));
+  } catch (err) { next(err); }
+});
+
+watchRouter.post('/web/follow', async (req, res, next) => {
+  try {
+    res.status(201).json(await service.webFollow(webFollowSchema.parse(req.body), req.user.id));
+  } catch (err) { next(err); }
+});
+
 watchRouter.get('/items/:id/similar', async (req, res, next) => {
   try {
     res.json(await service.similarItems(req.params.id, similarSchema.parse(req.query), req.user.id, reveal(req)));
