@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { Layers, Sparkles, BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileDown, FileText, GraduationCap, LayoutDashboard, LayoutList, MonitorSmartphone, RefreshCw, Search, Star, X } from 'lucide-react';
+import { Layers, Sparkles, BookmarkPlus, Check, CheckCheck, ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, ChevronRight, Circle, Clock, ExternalLink, EyeOff, FileDown, FileText, FilterX, GraduationCap, LayoutDashboard, LayoutList, MonitorSmartphone, RefreshCw, Search, Star, X } from 'lucide-react';
 import ItemPreview from '@/components/updates/ItemPreview';
 import WeekList from '@/components/updates/WeekList';
 import CategoryOrderModal from '@/components/updates/CategoryOrderModal';
@@ -647,6 +647,22 @@ export default function MagazinePage() {
     applySearch('', true);
   }
 
+  /** Azzera tutti i filtri: torna alla rivista «Tutti», senza ricerca, chip, stella o fonte. */
+  function resetFilters() {
+    window.history.pushState(null, '', '/updates/magazine');
+    noteView();
+    setSections(null);
+    setPreview(null);
+    setSrcId(null);
+    setSrcSite(null);
+    setStarOnly(false);
+    setTag(null);
+    setQ(null);
+    setQuery('');
+    setTopic(null);
+    window.scrollTo({ top: 0 });
+  }
+
   // ord: ordine effettivo (nella rivista intera quello di allOrder)
   const load = useCallback(async (d: number, key: string | null, ord: Order, text: string | null, chip: ItemTag | null) => {
     const seq = ++loadSeq.current;
@@ -1194,6 +1210,7 @@ export default function MagazinePage() {
   // Ricerca da passare alla lista: la frase o la chip
   const listSearch = tag ? `tag=${encodeURIComponent(tag.id)}&tagName=${encodeURIComponent(tag.name)}` : `q=${encodeURIComponent(q ?? '')}`;
   const focus = !!(srcId || srcSite);
+  const hasActiveFilters = !!(q || tag || starOnly || topic || focus);
   const headSite = srcSite || (srcItems?.[0] ? siteOf(srcItems[0].url) : '');
 
   return (
@@ -1244,6 +1261,12 @@ export default function MagazinePage() {
           )}
           </>)}
           <span className="flex-1" />
+          {hasActiveFilters && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={resetFilters} title="Azzera i filtri e torna alla rivista completa">
+              <FilterX size={14} aria-hidden="true" />
+              <span className="hidden sm:inline">Azzera filtri</span>
+            </button>
+          )}
           <button type="button" className="icon-btn" onClick={() => days !== null && topic !== undefined && load(days, topic, effOrder, q, tag)} disabled={loading} aria-label="Aggiorna la rivista" title="Aggiorna la rivista">
             <RefreshCw size={16} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
           </button>

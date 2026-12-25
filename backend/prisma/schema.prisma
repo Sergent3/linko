@@ -54,6 +54,8 @@ model User {
   appNotifications     AppNotification[]
   pushSubscriptions    PushSubscription[]
   watchCategories      WatchCategory[]
+  searchHistory        SearchHistory[]
+  savedAnalyses        SavedAnalysis[]
 }
 
 model RefreshToken {
@@ -465,4 +467,35 @@ model AppSetting {
   key       String   @id
   value     String
   updatedAt DateTime @updatedAt
+}
+
+/// Cronologia della Cerca: una riga per query distinta, aggiornata a ogni riuso (più recenti prima)
+model SearchHistory {
+  id        String   @id @default(cuid())
+  userId    String
+  query     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, query])
+  @@index([userId, updatedAt])
+}
+
+model SavedAnalysis {
+  id        String   @id @default(cuid())
+  userId    String
+  query     String
+  title     String
+  report      Json
+  sources     Json
+  images      Json
+  explanation Json?
+  followups   Json?
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
 }

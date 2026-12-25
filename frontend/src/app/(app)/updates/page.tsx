@@ -2185,6 +2185,10 @@ export default function UpdatesPage() {
           <GraduationCap size={14} aria-hidden="true" />
           <span>Paper</span>
         </Link>
+        <Link href="/updates/cerca" className="btn btn-secondary btn-sm" title="Cerca: motore di ricerca sul web e nel tuo archivio, con risposta sintetica">
+          <Search size={14} aria-hidden="true" />
+          <span>Cerca</span>
+        </Link>
         <div className="kind-toggles" role="group" aria-label="Tipi di fonte">
           {KIND_TOGGLES.map(({ kind, label, Icon }) => {
             // In una categoria (scelta o della fonte aperta) l'interruttore vale per quella

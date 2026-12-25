@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { isIP } from 'net';
 import { config } from '../../config';
 import { redis } from '../../lib/redis';
+import { serpSearch } from './web-serp';
 
 /**
  * "Cerca simili sul web", a partire da un articolo:
@@ -12,7 +13,8 @@ import { redis } from '../../lib/redis';
  */
 
 export interface SiteSuggestion { name: string; url: string; why: string }
-export interface WebResult { url: string; title: string; snippet: string; site: string; publishedAt: string | null }
+export interface WebResult { url: string; title: string; snippet: string; site: string; publishedAt: string | null; image: string | null }
+export interface WebImage { src: string; title: string; url: string }
 
 const SITES_TIMEOUT_MS = 20_000;
 const SITES_TTL_S = 14 * 24 * 3600;
@@ -103,29 +105,132 @@ export async function suggestSites(input: { title: string; titleIt?: string | nu
   return sites;
 }
 
-/** Articoli recenti sul web (SearXNG): notizie e risultati generali dell'ultimo mese, senza doppioni. */
-export async function searchWeb(query: string): Promise<WebResult[]> {
+interface SearxResult { url?: string; title?: string; content?: string; publishedDate?: string | null; img_src?: string; thumbnail_src?: string; thumbnail?: string; length?: string | number | null; author?: string | null; engine?: string }
+
+/** Immagine di un risultato SearXNG, solo se è un indirizzo pubblico mostrabile dal browser. */
+function resultImage(r: SearxResult): string | null {
+  for (const cand of [r.img_src, r.thumbnail_src, r.thumbnail]) {
+    if (cand && /^https?:\/\//i.test(cand) && publicUrl(cand)) return cand;
+  }
+  return null;
+}
+
+/** Una pagina di risultati SearXNG per categoria (news/general/images); array vuoto o eccezione in caso d'errore. */
+async function askSearx(q: string, categories: string, opts: { timeRange?: 'month' | null; pageno?: number; engines?: string } = {}): Promise<SearxResult[]> {
+  const params = new URLSearchParams({ q, format: 'json', categories, safesearch: '0' });
+  if (opts.engines) { params.delete('categories'); params.set('engines', opts.engines); }
+  if (opts.timeRange) params.set('time_range', opts.timeRange);
+  if (opts.pageno && opts.pageno > 1) params.set('pageno', String(opts.pageno));
+  const res = await fetch(`${config.SEARXNG_URL}/search?${params}`, { signal: AbortSignal.timeout(12_000) });
+  if (!res.ok) throw new Error(`SearXNG ${res.status}`);
+  const body = (await res.json()) as { results?: SearxResult[] };
+  return body.results ?? [];
+}
+
+/**
+ * Risultati dal web (SearXNG), senza doppioni, con eventuale immagine.
+ * deep=false (default, per "Cerca simili"): notizie e risultati generali dell'ultimo mese.
+ * deep=true (per la Cerca e l'analisi): notizie recenti + risultati generali senza limite di
+ * tempo su più pagine, fino a `max` risultati, per una ricerca più approfondita.
+ */
+export async function searchWeb(query: string, opts: { deep?: boolean; max?: number } = {}): Promise<WebResult[]> {
   const q = query.replace(/\s+/g, ' ').trim().slice(0, 200);
   if (!q) return [];
-  const key = `watch:web-search:v1:${createHash('sha256').update(q).digest('hex')}`;
+  const deep = opts.deep ?? false;
+  const max = opts.max ?? (deep ? 60 : 30);
+  const key = `watch:web-search:v2:${deep ? 'd' : 's'}:${max}:${createHash('sha256').update(q).digest('hex')}`;
   const cached = await redis.get(key).catch(() => null);
   if (cached) return JSON.parse(cached) as WebResult[];
-  const ask = async (categories: string) => {
-    const params = new URLSearchParams({ q, format: 'json', categories, time_range: 'month', safesearch: '0' });
-    const res = await fetch(`${config.SEARXNG_URL}/search?${params}`, { signal: AbortSignal.timeout(12_000) });
-    if (!res.ok) throw new Error(`SearXNG ${res.status}`);
-    const body = (await res.json()) as { results?: { url?: string; title?: string; content?: string; publishedDate?: string | null }[] };
-    return body.results ?? [];
-  };
-  const [news, general] = await Promise.allSettled([ask('news'), ask('general')]);
-  if (news.status === 'rejected' && general.status === 'rejected') throw new Error('Ricerca sul web non disponibile');
+  // Notizie sempre recenti; i risultati generali: un mese (normale) o senza limite su più pagine (approfondito)
+  const jobs = deep
+    ? [askSearx(q, 'news', { timeRange: 'month' }), askSearx(q, 'general'), askSearx(q, 'general', { pageno: 2 }), askSearx(q, 'general', { pageno: 3 })]
+    : [askSearx(q, 'news', { timeRange: 'month' }), askSearx(q, 'general', { timeRange: 'month' })];
+  const settled = await Promise.allSettled(jobs);
+  if (settled.every((s) => s.status === 'rejected')) throw new Error('Ricerca sul web non disponibile');
   const seen = new Set<string>();
   const out: WebResult[] = [];
-  for (const r of [...(news.status === 'fulfilled' ? news.value : []), ...(general.status === 'fulfilled' ? general.value : [])]) {
+  for (const s of settled) {
+    if (s.status !== 'fulfilled') continue;
+    for (const r of s.value) {
+      const u = r.url ? publicUrl(r.url) : null;
+      if (!u || !r.title) continue;
+      if (SOCIAL.test(u.hostname)) continue;
+      const k = u.href.replace(/[?#].*$/, '').replace(/\/$/, '');
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const date = r.publishedDate ? new Date(r.publishedDate) : null;
+      out.push({
+        url: u.href,
+        title: r.title.trim().slice(0, 300),
+        snippet: (r.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 280),
+        site: siteOf(u.href),
+        publishedAt: date && !Number.isNaN(date.getTime()) ? date.toISOString() : null,
+        image: resultImage(r),
+      });
+      if (out.length >= max) break;
+    }
+    if (out.length >= max) break;
+  }
+  await redis.set(key, JSON.stringify(out), 'EX', WEB_TTL_S).catch(() => undefined);
+  return out;
+}
+
+/** Immagini sul tema (categoria images di SearXNG), senza doppioni e solo da indirizzi pubblici. */
+export async function searchImages(query: string, max = 12): Promise<WebImage[]> {
+  const q = query.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!q) return [];
+  const key = `watch:web-images:v1:${max}:${createHash('sha256').update(q).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return JSON.parse(cached) as WebImage[];
+  let results: SearxResult[] = [];
+  try {
+    results = await askSearx(q, 'images');
+  } catch (err) {
+    console.error(`[search] immagini non disponibili: ${(err as Error).message}`);
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: WebImage[] = [];
+  for (const r of results) {
+    const src = resultImage(r);
     const u = r.url ? publicUrl(r.url) : null;
-    if (!u || !r.title) continue;
+    if (!src || !u) continue;
     if (SOCIAL.test(u.hostname)) continue;
-    const k = u.href.replace(/[?#].*$/, '').replace(/\/$/, '');
+    if (seen.has(src)) continue;
+    seen.add(src);
+    out.push({ src, title: (r.title ?? '').trim().slice(0, 200), url: u.href });
+    if (out.length >= max) break;
+  }
+  await redis.set(key, JSON.stringify(out), 'EX', WEB_TTL_S).catch(() => undefined);
+  return out;
+}
+
+/** È l'indirizzo di un PDF? (estensione .pdf, ignorando query string e frammento) */
+function isPdfUrl(url: string): boolean {
+  try { return /\.pdf$/i.test(new URL(url).pathname); } catch { return false; }
+}
+
+/** Documenti PDF sul tema (SearXNG, query con filetype:pdf); tiene solo i risultati che puntano a un .pdf. */
+export async function searchPdf(query: string, max = 30): Promise<WebResult[]> {
+  const q = query.replace(/\s+/g, ' ').trim().slice(0, 180);
+  if (!q) return [];
+  const key = `watch:web-pdf:v1:${max}:${createHash('sha256').update(q).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return JSON.parse(cached) as WebResult[];
+  let results: SearxResult[] = [];
+  try {
+    results = await askSearx(`${q} filetype:pdf`, 'general');
+  } catch (err) {
+    console.error(`[search] ricerca PDF non disponibile: ${(err as Error).message}`);
+    throw new Error('Ricerca PDF non disponibile');
+  }
+  const seen = new Set<string>();
+  const out: WebResult[] = [];
+  for (const r of results) {
+    const u = r.url ? publicUrl(r.url) : null;
+    if (!u || !r.title || !isPdfUrl(u.href)) continue;
+    if (SOCIAL.test(u.hostname)) continue;
+    const k = u.href.replace(/[?#].*$/, '');
     if (seen.has(k)) continue;
     seen.add(k);
     const date = r.publishedDate ? new Date(r.publishedDate) : null;
@@ -135,8 +240,9 @@ export async function searchWeb(query: string): Promise<WebResult[]> {
       snippet: (r.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 280),
       site: siteOf(u.href),
       publishedAt: date && !Number.isNaN(date.getTime()) ? date.toISOString() : null,
+      image: resultImage(r),
     });
-    if (out.length >= 30) break;
+    if (out.length >= max) break;
   }
   await redis.set(key, JSON.stringify(out), 'EX', WEB_TTL_S).catch(() => undefined);
   return out;
@@ -361,4 +467,164 @@ export async function judgeOpposing(article: { title: string; thesis: string }, 
     console.error(`[procon] filtro degli articoli contrari non disponibile: ${(err as Error).message}`);
     return null;
   }
+}
+
+// ── Cerca: video e social ────────────────────────────────────────────────────
+
+export interface WebVideo { url: string; title: string; snippet: string; site: string; thumbnail: string | null; duration: string | null; author: string | null; publishedAt: string | null }
+export interface SocialPost { url: string; title: string; snippet: string; site: string; network: string; publishedAt: string | null; image: string | null }
+
+const isoDate = (v: string | null | undefined): string | null => {
+  const date = v ? new Date(v) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toISOString() : null;
+};
+
+/** Durata di un video come m:ss / h:mm:ss (SearXNG la dà come testo o come secondi). */
+function videoDuration(v: string | number | null | undefined): string | null {
+  if (typeof v === 'string') { const t = v.trim(); return /^\d{1,2}(:\d{2}){1,2}$/.test(t) ? t.replace(/^0(\d:)/, '$1') : null; }
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return null;
+  const sec = Math.round(v);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), ss = String(sec % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+
+/** Video sul tema (categoria videos di SearXNG: YouTube, Dailymotion, Bing/DuckDuckGo video…). */
+export async function searchVideos(query: string, max = 40): Promise<WebVideo[]> {
+  const q = query.replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!q) return [];
+  const key = `watch:web-videos:v1:${max}:${createHash('sha256').update(q).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return JSON.parse(cached) as WebVideo[];
+  let results: SearxResult[] = [];
+  try {
+    results = await askSearx(q, 'videos');
+  } catch (err) {
+    console.error(`[search] video non disponibili: ${(err as Error).message}`);
+    throw new Error('Ricerca video non disponibile');
+  }
+  const seen = new Set<string>();
+  const out: WebVideo[] = [];
+  for (const r of results) {
+    const u = r.url ? publicUrl(r.url) : null;
+    if (!u || !r.title) continue;
+    const k = u.href.replace(/#.*$/, '');
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({
+      url: u.href,
+      title: r.title.trim().slice(0, 300),
+      snippet: (r.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 280),
+      site: siteOf(u.href),
+      thumbnail: resultImage(r),
+      duration: videoDuration(r.length),
+      author: typeof r.author === 'string' && r.author.trim() ? r.author.trim().slice(0, 120) : null,
+      publishedAt: isoDate(r.publishedDate),
+    });
+    if (out.length >= max) break;
+  }
+  await redis.set(key, JSON.stringify(out), 'EX', WEB_TTL_S).catch(() => undefined);
+  return out;
+}
+
+/** Reti sociali riconosciute dall'host; "site" è il dominio usato per la ricerca mirata (assente = solo riconoscimento). */
+const NETWORKS: { name: string; host: RegExp; site?: string }[] = [
+  { name: 'Reddit', host: /(^|\.)reddit\.com$/i, site: 'reddit.com' },
+  { name: 'X', host: /(^|\.)(x|twitter)\.com$/i, site: 'x.com' },
+  { name: 'Facebook', host: /(^|\.)facebook\.com$/i, site: 'facebook.com' },
+  { name: 'Instagram', host: /(^|\.)instagram\.com$/i, site: 'instagram.com' },
+  { name: 'TikTok', host: /(^|\.)tiktok\.com$/i, site: 'tiktok.com' },
+  { name: 'LinkedIn', host: /(^|\.)linkedin\.com$/i, site: 'linkedin.com' },
+  { name: 'Threads', host: /(^|\.)threads\.(net|com)$/i },
+  { name: 'Pinterest', host: /(^|\.)pinterest\.[a-z.]+$/i },
+];
+const FEDIVERSE_ENGINES = 'lemmy posts,tootfinder';
+const HIDDEN_SNIPPET = /site owner hides the web page description/i;
+
+/** Titolo leggibile quando il motore restituisce solo "Link to sito": lo si ricava dall'indirizzo. */
+function socialTitle(raw: string, u: URL, network: string): string {
+  const t = raw.replace(/\s*:?\s*Link to \S+\s*$/i, '').trim();
+  if (t && !/^https?:\/\//i.test(t) && t !== u.hostname) return t.slice(0, 300);
+  const parts = u.pathname.split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
+  const sub = network === 'Reddit' && parts[0] === 'r' && parts[1] ? `r/${parts[1]}: ` : '';
+  const slug = [...parts].reverse().find((p) => /[a-zA-ZÀ-￿]{3,}/.test(p) && p.length > 8 && !/^[A-Za-z0-9_-]{6,14}$/.test(p)) ?? '';
+  const words = slug.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (words) return (sub + words.charAt(0).toUpperCase() + words.slice(1)).slice(0, 300);
+  return `${sub}${network} — ${parts.slice(0, 2).join('/') || u.hostname}`.slice(0, 300);
+}
+
+const plainWords = (t: string): string => ` ${t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+
+/**
+ * I motori rispettano solo in parte "site:" e restituiscono anche profili e pagine che non c'entrano:
+ * si tiene un risultato solo se titolo, estratto o indirizzo contengono le parole della domanda
+ * (tutte se sono una o due, altrimenti almeno i due terzi).
+ */
+function aboutQuery(query: string): (text: string) => boolean {
+  const terms = [...new Set(plainWords(query).trim().split(' ').filter((w) => w.length >= 2))];
+  if (terms.length === 0) return () => true;
+  const need = terms.length <= 2 ? terms.length : Math.ceil((terms.length * 2) / 3);
+  return (text) => {
+    const hay = plainWords(text);
+    // Parole corte e numeri valgono solo interi ("21" non deve combaciare con "2021")
+    const hits = terms.filter((w) => (w.length >= 4 && !/^\d+$/.test(w) ? hay.includes(w) : hay.includes(` ${w} `))).length;
+    return hits >= need;
+  };
+}
+
+/**
+ * Post e discussioni dai social: una ricerca mirata per rete (site:…) più il fediverso (Lemmy, Mastodon).
+ * Si tengono solo i risultati che stanno davvero su un social; le reti si alternano nell'elenco.
+ */
+export async function searchSocial(query: string, max = 48): Promise<SocialPost[]> {
+  const q = query.replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (!q) return [];
+  const key = `watch:web-social:v4:${max}:${createHash('sha256').update(q).digest('hex')}`;
+  const cached = await redis.get(key).catch(() => null);
+  if (cached) return JSON.parse(cached) as SocialPost[];
+  const targeted = NETWORKS.filter((n) => n.site);
+  const batches = await Promise.all([
+    // Prima l'API di ricerca (DuckDuckGo, che da qui SearXNG non raggiunge); se non è disponibile, SearXNG
+    ...targeted.map(async (n): Promise<SearxResult[]> =>
+      (await serpSearch(`${q} site:${n.site}`)) ?? (await askSearx(`${q} site:${n.site}`, 'general').catch(() => [] as SearxResult[]))),
+    askSearx(q, 'social media', { engines: FEDIVERSE_ENGINES }).then((rs) => rs.map((r) => ({ ...r, engine: 'fediverse' }))).catch(() => [] as SearxResult[]),
+  ]);
+  if (batches.every((b) => b.length === 0)) throw new Error('Ricerca social non disponibile');
+  const seen = new Set<string>();
+  const relevant = aboutQuery(q);
+  const byNetwork = new Map<string, SocialPost[]>();
+  for (const r of batches.flat()) {
+    const u = r.url ? publicUrl(r.url) : null;
+    if (!u) continue;
+    const network = r.engine === 'fediverse' ? 'Fediverso' : NETWORKS.find((n) => n.host.test(u.hostname))?.name;
+    if (!network) continue;
+    // Home, login e pagine di servizio non sono contenuti
+    if (u.pathname.replace(/\/+$/, '') === '' || /logout|login|signup/i.test(u.pathname + u.search)) continue;
+    const k = u.href.replace(/[?#].*$/, '').replace(/\/+$/, '');
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const content = (r.content ?? '').replace(/\s+/g, ' ').trim();
+    // Il fediverso ha motori propri che cercano già nel testo; per gli altri si verifica la pertinenza
+    let path = u.pathname;
+    try { path = decodeURIComponent(path); } catch { /* resta com'è */ }
+    if (network !== 'Fediverso' && !relevant(`${r.title ?? ''} ${HIDDEN_SNIPPET.test(content) ? '' : content} ${path}`)) continue;
+    const list = byNetwork.get(network) ?? [];
+    list.push({
+      url: u.href,
+      title: socialTitle((r.title ?? '').trim(), u, network),
+      snippet: HIDDEN_SNIPPET.test(content) ? '' : content.slice(0, 320),
+      site: siteOf(u.href),
+      network,
+      publishedAt: isoDate(r.publishedDate),
+      image: resultImage(r),
+    });
+    byNetwork.set(network, list);
+  }
+  // Alternanza: un risultato per rete a giro, così nessuna rete occupa tutta la pagina
+  const out: SocialPost[] = [];
+  const lists = [...byNetwork.values()];
+  for (let i = 0; out.length < max && lists.some((l) => i < l.length); i++) {
+    for (const l of lists) if (i < l.length && out.length < max) out.push(l[i]);
+  }
+  if (out.length) await redis.set(key, JSON.stringify(out), 'EX', WEB_TTL_S).catch(() => undefined);
+  return out;
 }

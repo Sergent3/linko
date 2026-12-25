@@ -1,4 +1,4 @@
-import type { AuthResponse, Bookmark, BookmarkFilters, BookmarkListResponse, CreateBookmarkDto, UpdateBookmarkDto, Folder, ImportResult, Tag, CreateWatchSourceDto, WatchItem, ItemTag, SearchChip, WatchItemContent, SimilarResponse, AiStatus, MagazineResponse, NotificationSettings, WatchItemListResponse, WatchPreview, WatchSource, UpdateWatchSourceDto, SiteCredential, DomainMove, DomainMoveResult, CredentialVerification, SaveCredentialDto, ExtensionStatus, FetchedPage, SessionInfo, ProCon } from '@/types/api';
+import type { AuthResponse, Bookmark, BookmarkFilters, BookmarkListResponse, CreateBookmarkDto, UpdateBookmarkDto, Folder, ImportResult, Tag, CreateWatchSourceDto, WatchItem, ItemTag, SearchChip, WatchItemContent, SimilarResponse, AiStatus, MagazineResponse, NotificationSettings, WatchItemListResponse, WatchPreview, WatchSource, UpdateWatchSourceDto, SiteCredential, DomainMove, DomainMoveResult, CredentialVerification, SaveCredentialDto, ExtensionStatus, FetchedPage, SessionInfo, ProCon, SearchResponse, AnalysisResponse, AnalysisReport, SearchResult, WebImage, SearchHistoryEntry, SavedAnalysisEntry, SimpleExplanation, AnalysisFollowup, FollowupResponse, ImagesResponse, PdfResponse, VideosResponse, SocialResponse, OnionResponse } from '@/types/api';
 
 const BASE = '/api/v1';
 
@@ -627,8 +627,48 @@ export const watchApi = {
   /** Il sito risponde? Ha un feed? */
   webCheck: (url: string) =>
     request<{ ok: boolean; feedUrl: string | null; finalUrl: string | null; latest: { title: string; titleIt: string | null; url: string; publishedAt: string | null }[] }>(`/watch/web/check?url=${encodeURIComponent(url)}`),
-  /** Segui un sito trovato: preferiti (cartella della categoria) + fonte degli aggiornamenti. */
-  webFollow: (body: { itemId: string; url: string; name?: string; pageTitle?: string; feedUrl?: string }) =>
+  /** Cerca: ricerca unificata web (SearXNG) + archivio personale, con risposta sintetica (DeepSeek). */
+  search: (q: string) => request<SearchResponse>(`/watch/search?q=${encodeURIComponent(q)}`),
+  /** Cerca → Analisi completa: report strutturato con citazioni, testo delle pagine e immagini. */
+  analyze: (q: string) => request<AnalysisResponse>(`/watch/search/analyze?q=${encodeURIComponent(q)}`),
+  /** Cerca → solo immagini (categoria images di SearXNG). */
+  searchImagesOnly: (q: string) => request<ImagesResponse>(`/watch/search/images?q=${encodeURIComponent(q)}`),
+  /** Cerca → solo video. */
+  searchVideos: (q: string) => request<VideosResponse>(`/watch/search/videos?q=${encodeURIComponent(q)}`),
+  /** Cerca → solo post e discussioni dai social. */
+  searchSocial: (q: string) => request<SocialResponse>(`/watch/search/social?q=${encodeURIComponent(q)}`),
+  /** Cerca → servizi .onion (dark web), interrogati dal server attraverso Tor. */
+  searchOnion: (q: string) => request<OnionResponse>(`/watch/search/onion?q=${encodeURIComponent(q)}`),
+  /** Cerca → solo documenti PDF. */
+  searchPdf: (q: string) => request<PdfResponse>(`/watch/search/pdf?q=${encodeURIComponent(q)}`),
+  /** Cronologia della Cerca (più recenti prima). */
+  searchHistory: () => request<SearchHistoryEntry[]>('/watch/search/history'),
+  /** Cancella tutta la cronologia della Cerca. */
+  clearSearchHistory: () => request<{ deleted: number }>('/watch/search/history', { method: 'DELETE' }),
+  /** Cancella una singola voce della cronologia. */
+  deleteSearchHistoryItem: (id: string) => request<{ deleted: number }>(`/watch/search/history/${id}`, { method: 'DELETE' }),
+  /** Salva un'analisi approfondita sull'account per recuperarla in seguito. */
+  saveAnalysis: (body: { query: string; report: AnalysisReport; sources: SearchResult[]; images: WebImage[]; explanation?: SimpleExplanation | null; followups?: AnalysisFollowup[] }) =>
+    request<SavedAnalysisEntry>('/watch/search/analysis', { method: 'POST', body: JSON.stringify(body) }),
+  /** Elenco delle analisi salvate (più recenti prima). */
+  savedAnalyses: () => request<SavedAnalysisEntry[]>('/watch/search/analysis'),
+  /** Un'analisi salvata completa. */
+  getSavedAnalysis: (id: string) => request<AnalysisResponse>(`/watch/search/analysis/${id}`),
+  /** Cancella un'analisi salvata. */
+  deleteSavedAnalysis: (id: string) => request<{ deleted: number }>(`/watch/search/analysis/${id}`, { method: 'DELETE' }),
+  /** «Spiega in parole semplici» un'analisi: riassunto chiaro, senza gergo. */
+  explainAnalysis: (report: AnalysisReport) => request<{ explanation: SimpleExplanation | null }>('/watch/search/explain', { method: 'POST', body: JSON.stringify({ report }) }),
+  /** Salva/aggiorna la spiegazione su un'analisi già salvata. */
+  updateSavedExplanation: (id: string, explanation: SimpleExplanation) =>
+    request<{ updated: number }>(`/watch/search/analysis/${id}/explanation`, { method: 'PUT', body: JSON.stringify({ explanation }) }),
+  /** Raffina un'analisi: una domanda di approfondimento → risposta con fonti citate. */
+  generateFollowup: (body: { question: string; query: string; reportTitle?: string; reportAbstract?: string }) =>
+    request<FollowupResponse>('/watch/search/followup', { method: 'POST', body: JSON.stringify(body) }),
+  /** Salva/sostituisce il thread di approfondimenti di un'analisi già salvata. */
+  updateSavedFollowups: (id: string, followups: AnalysisFollowup[]) =>
+    request<{ updated: number }>(`/watch/search/analysis/${id}/followups`, { method: 'PUT', body: JSON.stringify({ followups }) }),
+  /** Segui un sito trovato: preferiti (cartella della categoria) + fonte degli aggiornamenti. itemId assente = dalla Cerca. */
+  webFollow: (body: { itemId?: string; url: string; name?: string; pageTitle?: string; feedUrl?: string }) =>
     request<{ source: { id: string; name: string }; created: boolean; bookmarkId: string; folder: string | null }>('/watch/web/follow', { method: 'POST', body: JSON.stringify(body) }),
 
   /** Segna letti (o non letti) più elementi insieme. */

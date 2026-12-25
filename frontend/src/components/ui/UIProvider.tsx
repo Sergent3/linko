@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 import Modal from './Modal';
 
@@ -72,6 +72,9 @@ export function UIProvider({ children }: { children: React.ReactNode }) {
       setDialog({ type: 'prompt', opts, resolve });
     }), []);
 
+  // Valore stabile: senza useMemo ogni toast cambia il contesto e fa rieseguire gli effetti che dipendono da ui
+  const value = useMemo(() => ({ toast, confirm, prompt }), [toast, confirm, prompt]);
+
   function closeDialog(result: boolean | string | null) {
     if (!dialog) return;
     if (dialog.type === 'confirm') dialog.resolve(result === true);
@@ -80,7 +83,7 @@ export function UIProvider({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <UIContext.Provider value={{ toast, confirm, prompt }}>
+    <UIContext.Provider value={value}>
       {children}
 
       {dialog?.type === 'confirm' && (

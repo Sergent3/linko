@@ -5,7 +5,7 @@ import { prisma } from '../../lib/prisma';
 import { ADULT_CATEGORY, watchAdultQueue, watchQueue, watchQueueEvents, watchUserQueue, watchUserQueueEvents } from '../../lib/queue';
 import { normalizeAndHash } from '../../utils/url-hash';
 import { AppError } from '../../middleware/error.middleware';
-import { createBookmark } from '../bookmarks/bookmarks.service';
+import { createBookmark, searchBookmarks } from '../bookmarks/bookmarks.service';
 import { config } from '../../config';
 import { hiddenSectionNames, hiddenUnlocked } from '../../lib/hidden-sections';
 
@@ -22,9 +22,13 @@ import { TAG_SELECT, chipSearch, flatTags, listSearchChips } from './item-tags';
 import { cleanImageUrl, duplicateKeys, knownImage, pickForMagazine } from './magazine';
 import { mergeCategoryOrder, positionsFor } from './category-order';
 import { clusterStories, scoreStory, splitOutlet, type StoryReason } from './stories';
-import { checkSite, judgeOpposing, judgeSimilar, publicUrl, searchWeb, siteOf, suggestSites, translateTitles } from './web-similar';
+import { checkSite, judgeOpposing, judgeSimilar, publicUrl, searchWeb, searchImages, searchPdf, searchVideos, searchSocial, siteOf, suggestSites, translateTitles, type WebImage, type WebResult } from './web-similar';
 import { redis } from '../../lib/redis';
 import { askProCon, type ProCon } from './procon';
+import { answerFromResults } from './web-answer';
+import { buildReport, explainSimply, fetchArticleText, type AnalysisReport, type SimpleExplanation } from './web-analyze';
+import { searchOnion } from './web-onion';
+import { serpUsage } from './web-serp';
 import { scoreSimilar } from './similar-score';
 import { paperAsHtml, readPaper } from './paper';
 import { loadPaperPicks, loadPaperShelf, paperPool, matchPapers, paperSourceCounts, rememberPaperTaste } from './papers.service';
@@ -1631,15 +1635,16 @@ export async function webSiteCheck(url: string) {
  * partenza), la pagina trovata come suo figlio, e diventa una fonte degli aggiornamenti.
  * La fonte usa il feed del sito; senza feed, il worker cerca un feed o un'area da seguire.
  */
-export async function webFollow(dto: { itemId: string; url: string; name?: string; pageTitle?: string; feedUrl?: string }, userId: string) {
-  const item = await assertItem(dto.itemId, userId);
+export async function webFollow(dto: { itemId?: string; url: string; name?: string; pageTitle?: string; feedUrl?: string }, userId: string) {
+  const item = dto.itemId ? await assertItem(dto.itemId, userId) : null;
   const target = publicUrl(dto.url);
   if (!target) throw new AppError(400, 'Indirizzo non valido');
   // Una sezione (es. /category/naval-news/) resta tale; un articolo porta alla home del sito
   const isArticle = !!dto.pageTitle;
   const siteUrl = isArticle ? `${target.origin}/` : target.href;
   const name = (dto.name?.trim() || siteOf(siteUrl)).slice(0, 200);
-  const category = (await resolveCategories(userId)).get(item.sourceId) ?? null;
+  // Dalla Cerca non c'è un articolo di partenza: nessuna categoria (preferito senza cartella)
+  const category = item ? (await resolveCategories(userId)).get(item.sourceId) ?? null : null;
   const folder = category
     ? await prisma.folder.findFirst({ where: { userId, name: category }, orderBy: [{ parentId: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }] })
       ?? await prisma.folder.create({ data: { userId, name: category } })
@@ -1687,6 +1692,356 @@ export async function webFollow(dto: { itemId: string; url: string; name?: strin
     bookmarkId: siteBookmark.id,
   }), userId);
   return { source: { id: source.id, name: source.name }, created: true, bookmarkId: siteBookmark.id, folder: folder?.name ?? null };
+}
+
+// ── Cerca: ricerca unificata (web + archivio personale) con risposta AI ──────
+
+export interface SearchResultOut {
+  ref: number;
+  kind: 'web' | 'bookmark' | 'item';
+  url: string;
+  title: string;
+  titleIt: string | null;
+  snippet: string;
+  site: string;
+  image: string | null;
+  known: 'source' | 'bookmark' | null;
+  bookmarkId?: string;
+  folder?: string | null;
+  itemId?: string;
+  sourceName?: string | null;
+  listedAt?: string | null;
+}
+
+/**
+ * Come un motore di ricerca: la domanda va a SearXNG (web) e, in parallelo, ai segnalibri e
+ * agli aggiornamenti dell'utente; DeepSeek capisce la domanda (concetti), sceglie e riordina i
+ * risultati e scrive una risposta sintetica con citazioni [n] (ref di ogni risultato). Se DeepSeek
+ * non risponde, restano tutti i risultati senza sintesi; se SearXNG tace, resta l'archivio.
+ */
+export async function searchAll(dto: { q: string }, userId: string, revealHidden = false) {
+  const q = dto.q.trim();
+  void recordSearch(userId, q);
+  const WEB_MAX = 30;
+  const OWN_MAX = 12;
+  const [concepts, web, bms, itemsRes, known, images] = await Promise.all([
+    expandQuery(q).catch(() => null),
+    searchWeb(q, { deep: true }).catch((err) => { console.error(`[search] web non disponibile: ${(err as Error).message}`); return []; }),
+    searchBookmarks(userId, { q, limit: OWN_MAX }, revealHidden).catch(() => []),
+    listItems({ page: 1, limit: OWN_MAX, q } as ListItemsDto, userId, revealHidden).catch(() => ({ data: [] as never[] })),
+    knownSites(userId),
+    searchImages(q).catch(() => [] as WebImage[]),
+  ]);
+
+  const results: SearchResultOut[] = [];
+  let ref = 0;
+  for (const r of web.slice(0, WEB_MAX)) {
+    results.push({ ref: ++ref, kind: 'web', url: r.url, title: r.title, titleIt: null, snippet: r.snippet, site: r.site, image: r.image, known: known(r.url) });
+  }
+  for (const it of itemsRes.data) {
+    results.push({
+      ref: ++ref, kind: 'item', url: it.url, title: it.title, titleIt: it.titleIt ?? null,
+      snippet: (it.summaryBrief ?? '').slice(0, 280), site: siteOf(it.url),
+      image: it.image ? publicImage(it.image) : null, known: 'source',
+      itemId: it.id, sourceName: it.source?.name ?? null,
+      listedAt: it.listedAt instanceof Date ? it.listedAt.toISOString() : (it.listedAt ?? null),
+    });
+  }
+  for (const b of bms) {
+    if (!b) continue;
+    results.push({
+      ref: ++ref, kind: 'bookmark', url: b.url, title: b.title || siteOf(b.url), titleIt: null,
+      snippet: (b.description ?? '').slice(0, 280), site: siteOf(b.url), image: b.imageUrl ?? null, known: 'bookmark',
+      bookmarkId: b.id, folder: b.folder?.name ?? null,
+    });
+  }
+
+  // Titoli dei risultati web tradotti in italiano (fra parentesi nella UX); null se già in italiano
+  const webResults = results.filter((r) => r.kind === 'web');
+  if (webResults.length > 0) {
+    const titlesIt = await translateTitles(webResults.map((r) => r.title)).catch(() => webResults.map(() => null));
+    webResults.forEach((r, i) => { r.titleIt = titlesIt[i] ?? null; });
+  }
+
+  const answer = await answerFromResults(
+    q,
+    results.map((r) => ({ ref: r.ref, title: r.titleIt || r.title, snippet: r.snippet, origin: r.kind })),
+  ).catch(() => null);
+
+  // Con il giudizio di DeepSeek: prima i risultati tenuti (nel suo ordine), poi gli altri
+  let ordered = results;
+  let kept = results.length;
+  if (answer && answer.keep.length > 0) {
+    const pos = new Map(answer.keep.map((n, i) => [n, i]));
+    const inKeep = results.filter((r) => pos.has(r.ref)).sort((a, b) => pos.get(a.ref)! - pos.get(b.ref)!);
+    const rest = results.filter((r) => !pos.has(r.ref));
+    ordered = [...inKeep, ...rest];
+    kept = inKeep.length;
+  }
+
+  return {
+    query: q,
+    answered: !!answer,
+    answer: answer?.answer ?? null,
+    concepts: concepts ?? [],
+    kept,
+    results: ordered,
+    images,
+  };
+}
+
+export interface AnalysisFollowup {
+  question: string;
+  report: AnalysisReport | null;
+  sources: SearchResultOut[];
+  images: WebImage[];
+  createdAt: string;
+}
+
+/**
+ * Approfondisci: una domanda genera una NUOVA analisi completa (report strutturato con fonti e
+ * immagini), tenuta accanto alla precedente. Per restare in tema la ricerca combina l'argomento
+ * dell'analisi di partenza con la domanda (se la domanda non lo contiene già).
+ */
+export async function followUpAnalysis(
+  input: { question: string; query: string; reportTitle?: string; reportAbstract?: string },
+  userId: string,
+  revealHidden = false,
+): Promise<{ question: string; report: AnalysisReport | null; sources: SearchResultOut[]; images: WebImage[] }> {
+  const question = input.question.trim().slice(0, 300);
+  const topic = (input.reportTitle || input.query).trim();
+  const q = (topic && !question.toLowerCase().includes(topic.toLowerCase()) ? `${topic} ${question}` : question).slice(0, 200);
+  const res = await analyze({ q }, userId, revealHidden);
+  return { question, report: res.report, sources: res.sources, images: res.images };
+}
+
+/**
+ * Analisi completa: cerca in profondità (web + archivio), scarica il testo delle prime pagine web
+ * e, con DeepSeek, produce un report strutturato con citazioni [n] alle fonti. Raccoglie anche le
+ * immagini sul tema. Su richiesta (è più lenta e costosa della Cerca), con cache di 24 ore.
+ */
+export async function analyze(dto: { q: string }, userId: string, revealHidden = false) {
+  const q = dto.q.trim();
+  const FETCH_TOP = 16;
+  const [concepts, web, bms, itemsRes, images] = await Promise.all([
+    expandQuery(q).catch(() => null),
+    searchWeb(q, { deep: true, max: 40 }).catch((err) => { console.error(`[search] web non disponibile: ${(err as Error).message}`); return []; }),
+    searchBookmarks(userId, { q, limit: 10 }, revealHidden).catch(() => []),
+    listItems({ page: 1, limit: 10, q } as ListItemsDto, userId, revealHidden).catch(() => ({ data: [] as never[] })),
+    searchImages(q).catch(() => [] as WebImage[]),
+  ]);
+
+  const sources: (SearchResultOut & { text: string })[] = [];
+  let ref = 0;
+  for (const r of web.slice(0, 20)) {
+    sources.push({ ref: ++ref, kind: 'web', url: r.url, title: r.title, titleIt: null, snippet: r.snippet, site: r.site, image: r.image, known: null, text: r.snippet });
+  }
+  for (const it of itemsRes.data) {
+    sources.push({
+      ref: ++ref, kind: 'item', url: it.url, title: it.title, titleIt: it.titleIt ?? null,
+      snippet: (it.summaryBrief ?? '').slice(0, 280), site: siteOf(it.url), image: it.image ? publicImage(it.image) : null,
+      known: 'source', itemId: it.id, sourceName: it.source?.name ?? null, text: it.summaryBrief ?? it.title,
+    });
+  }
+  for (const b of bms) {
+    if (!b) continue;
+    sources.push({
+      ref: ++ref, kind: 'bookmark', url: b.url, title: b.title || siteOf(b.url), titleIt: null,
+      snippet: (b.description ?? '').slice(0, 280), site: siteOf(b.url), image: b.imageUrl ?? null,
+      known: 'bookmark', bookmarkId: b.id, folder: b.folder?.name ?? null, text: b.description ?? b.title ?? '',
+    });
+  }
+
+  // Scarica il testo delle prime pagine web (il resto resta col solo estratto): più materiale per l'analisi
+  await Promise.all(
+    sources.filter((s) => s.kind === 'web').slice(0, FETCH_TOP).map(async (s) => {
+      const { text, image } = await fetchArticleText(s.url);
+      if (text) s.text = text;
+      if (!s.image && image) s.image = image;
+    }),
+  );
+
+  const report = await buildReport(q, sources.map((s) => ({ ref: s.ref, title: s.title, url: s.url, site: s.site, text: s.text }))).catch(() => null);
+
+  return {
+    query: q,
+    analyzed: !!report,
+    report,
+    concepts: concepts ?? [],
+    // Le fonti senza il testo grezzo (solo i metadati per la UI)
+    sources: sources.map(({ text: _t, ...s }) => s),
+    images,
+  };
+}
+
+// ── Cronologia della Cerca ───────────────────────────────────────────────────
+
+/** Registra (o aggiorna la data di) una query nella cronologia; non blocca la ricerca se fallisce. */
+export async function recordSearch(userId: string, query: string): Promise<void> {
+  const q = query.trim().slice(0, 200);
+  if (!q) return;
+  await prisma.searchHistory
+    .upsert({
+      where: { userId_query: { userId, query: q } },
+      create: { userId, query: q },
+      update: { updatedAt: new Date() },
+    })
+    .catch(() => undefined);
+}
+
+/** Ultime query cercate, più recenti prima. */
+export async function searchHistory(userId: string, limit = 30) {
+  return prisma.searchHistory.findMany({
+    where: { userId },
+    orderBy: { updatedAt: 'desc' },
+    take: Math.min(Math.max(limit, 1), 100),
+    select: { id: true, query: true, updatedAt: true },
+  });
+}
+
+/** Cancella tutta la cronologia (id assente) o una singola voce. */
+export async function deleteSearchHistory(userId: string, id?: string): Promise<{ deleted: number }> {
+  const res = id
+    ? await prisma.searchHistory.deleteMany({ where: { id, userId } })
+    : await prisma.searchHistory.deleteMany({ where: { userId } });
+  return { deleted: res.count };
+}
+
+// ── Cerca: ricerca immagini e ricerca PDF dedicate ───────────────────────────
+
+/** Solo immagini sul tema (SearXNG, categoria images). */
+export async function searchImagesOnly(dto: { q: string }, userId: string) {
+  const q = dto.q.trim();
+  void recordSearch(userId, q);
+  const images = await searchImages(q, 40).catch(() => [] as WebImage[]);
+  return { query: q, images };
+}
+
+/** Solo video sul tema (SearXNG, categoria videos). */
+export async function searchVideosOnly(dto: { q: string }, userId: string) {
+  const q = dto.q.trim();
+  void recordSearch(userId, q);
+  return { query: q, videos: await searchVideos(q, 40) };
+}
+
+/** Solo post e discussioni dai social. */
+export async function searchSocialOnly(dto: { q: string }, userId: string) {
+  const q = dto.q.trim();
+  void recordSearch(userId, q);
+  const posts = await searchSocial(q, 48);
+  // Stato dell'API di ricerca a pagamento: la pagina avvisa quando la quota del mese è finita
+  return { query: q, posts, api: await serpUsage() };
+}
+
+/** Solo servizi .onion sul tema (Ahmia attraverso Tor). */
+export async function searchOnionOnly(dto: { q: string }, userId: string) {
+  const q = dto.q.trim();
+  void recordSearch(userId, q);
+  return { query: q, results: await searchOnion(q, 40) };
+}
+
+/** Solo documenti PDF sul tema. */
+export async function searchPdfDocs(dto: { q: string }, userId: string) {
+  const q = dto.q.trim();
+  void recordSearch(userId, q);
+  const known = await knownSites(userId);
+  let pdfs: WebResult[] = [];
+  try { pdfs = await searchPdf(q, 30); } catch { pdfs = []; }
+  const titlesIt = pdfs.length ? await translateTitles(pdfs.map((r) => r.title)).catch(() => pdfs.map(() => null)) : [];
+  return {
+    query: q,
+    results: pdfs.map((r, i): SearchResultOut => ({
+      ref: i + 1, kind: 'web', url: r.url, title: r.title, titleIt: titlesIt[i] ?? null,
+      snippet: r.snippet, site: r.site, image: r.image, known: known(r.url),
+    })),
+  };
+}
+
+// ── Cerca: analisi salvate sull'account ──────────────────────────────────────
+
+export type SaveAnalysisInput = {
+  query: string;
+  report: AnalysisReport;
+  sources: unknown[];
+  images: unknown[];
+  explanation?: SimpleExplanation | null;
+  followups?: unknown[] | null;
+};
+
+/** Salva un'analisi approfondita per recuperarla in seguito. */
+export async function saveAnalysis(userId: string, input: SaveAnalysisInput) {
+  const query = input.query.trim().slice(0, 200);
+  const title = (input.report.title?.trim() || query).slice(0, 300);
+  return prisma.savedAnalysis.create({
+    data: {
+      userId,
+      query,
+      title,
+      report: input.report as unknown as Prisma.InputJsonValue,
+      sources: input.sources as unknown as Prisma.InputJsonValue,
+      images: input.images as unknown as Prisma.InputJsonValue,
+      ...(input.explanation ? { explanation: input.explanation as unknown as Prisma.InputJsonValue } : {}),
+      ...(input.followups && input.followups.length ? { followups: input.followups as unknown as Prisma.InputJsonValue } : {}),
+    },
+    select: { id: true, query: true, title: true, createdAt: true },
+  });
+}
+
+/** Elenco delle analisi salvate (senza i blob pesanti), più recenti prima. */
+export async function savedAnalyses(userId: string, limit = 50) {
+  return prisma.savedAnalysis.findMany({
+    where: { userId },
+    orderBy: { createdAt: 'desc' },
+    take: Math.min(Math.max(limit, 1), 100),
+    select: { id: true, query: true, title: true, createdAt: true },
+  });
+}
+
+/** Un'analisi salvata completa, nel formato della risposta di analyze. */
+export async function getSavedAnalysis(userId: string, id: string) {
+  const row = await prisma.savedAnalysis.findFirst({ where: { id, userId } });
+  if (!row) throw new AppError(404, 'Analisi non trovata');
+  return {
+    id: row.id,
+    query: row.query,
+    analyzed: true,
+    report: row.report as unknown as AnalysisReport,
+    concepts: [] as string[],
+    sources: row.sources as unknown as SearchResultOut[],
+    images: row.images as unknown as WebImage[],
+    explanation: (row.explanation ?? null) as unknown as SimpleExplanation | null,
+    followups: (row.followups ?? []) as unknown as AnalysisFollowup[],
+    savedAt: row.createdAt,
+  };
+}
+
+/** Aggiorna la spiegazione «in parole semplici» di un'analisi già salvata. */
+export async function updateSavedExplanation(userId: string, id: string, explanation: SimpleExplanation): Promise<{ updated: number }> {
+  const res = await prisma.savedAnalysis.updateMany({
+    where: { id, userId },
+    data: { explanation: explanation as unknown as Prisma.InputJsonValue },
+  });
+  return { updated: res.count };
+}
+
+/** Sostituisce il thread di approfondimenti di un'analisi già salvata. */
+export async function updateSavedFollowups(userId: string, id: string, followups: unknown[]): Promise<{ updated: number }> {
+  const res = await prisma.savedAnalysis.updateMany({
+    where: { id, userId },
+    data: { followups: followups as unknown as Prisma.InputJsonValue },
+  });
+  return { updated: res.count };
+}
+
+/** Cancella un'analisi salvata. */
+export async function deleteSavedAnalysis(userId: string, id: string): Promise<{ deleted: number }> {
+  const res = await prisma.savedAnalysis.deleteMany({ where: { id, userId } });
+  return { deleted: res.count };
+}
+
+/** «Spiega in parole semplici»: riscrive un report in modo chiaro e senza gergo. */
+export async function explainAnalysis(report: AnalysisReport) {
+  return { explanation: await explainSimply(report).catch(() => null) };
 }
 
 // ── Pro e contro (DeepSeek, su richiesta) ───────────────────────────────────

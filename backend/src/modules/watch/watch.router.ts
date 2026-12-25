@@ -12,6 +12,12 @@ import {
   magazineSchema,
   papersSchema,
   previewSchema,
+  searchSchema,
+  saveAnalysisSchema,
+  explainSchema,
+  updateExplanationSchema,
+  followupQuerySchema,
+  updateFollowupsSchema,
   readAllSchema,
   readManySchema,
   renameCategorySchema,
@@ -187,6 +193,126 @@ watchRouter.get('/sources/:id/week', async (req, res, next) => {
 watchRouter.get('/items', async (req, res, next) => {
   try {
     res.json(await service.listItems(listItemsSchema.parse(req.query), req.user.id, reveal(req)));
+  } catch (err) { next(err); }
+});
+
+// Cerca: ricerca unificata web (SearXNG) + archivio personale, con risposta sintetica (DeepSeek)
+watchRouter.get('/search', async (req, res, next) => {
+  try {
+    res.json(await service.searchAll(searchSchema.parse(req.query), req.user.id, reveal(req)));
+  } catch (err) { next(err); }
+});
+
+// Cronologia della Cerca: elenco, cancella una voce, cancella tutto
+watchRouter.get('/search/history', async (req, res, next) => {
+  try {
+    res.json(await service.searchHistory(req.user.id));
+  } catch (err) { next(err); }
+});
+
+watchRouter.delete('/search/history', async (req, res, next) => {
+  try {
+    res.json(await service.deleteSearchHistory(req.user.id));
+  } catch (err) { next(err); }
+});
+
+watchRouter.delete('/search/history/:id', async (req, res, next) => {
+  try {
+    res.json(await service.deleteSearchHistory(req.user.id, req.params.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca → solo immagini (SearXNG categoria images)
+watchRouter.get('/search/images', async (req, res, next) => {
+  try {
+    res.json(await service.searchImagesOnly(searchSchema.parse(req.query), req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca → solo video (SearXNG categoria videos)
+watchRouter.get('/search/videos', async (req, res, next) => {
+  try {
+    res.json(await service.searchVideosOnly(searchSchema.parse(req.query), req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca → solo social (ricerche mirate per rete + fediverso)
+watchRouter.get('/search/social', async (req, res, next) => {
+  try {
+    res.json(await service.searchSocialOnly(searchSchema.parse(req.query), req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca → dark web (Ahmia attraverso Tor)
+watchRouter.get('/search/onion', async (req, res, next) => {
+  try {
+    res.json(await service.searchOnionOnly(searchSchema.parse(req.query), req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca → solo documenti PDF
+watchRouter.get('/search/pdf', async (req, res, next) => {
+  try {
+    res.json(await service.searchPdfDocs(searchSchema.parse(req.query), req.user.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca → Analisi completa: fonti con testo scaricato + report DeepSeek con citazioni e immagini
+watchRouter.get('/search/analyze', async (req, res, next) => {
+  try {
+    res.json(await service.analyze(searchSchema.parse(req.query), req.user.id, reveal(req)));
+  } catch (err) { next(err); }
+});
+
+// Cerca → analisi salvate: salva, elenca, apri, cancella
+watchRouter.post('/search/analysis', async (req, res, next) => {
+  try {
+    res.status(201).json(await service.saveAnalysis(req.user.id, saveAnalysisSchema.parse(req.body)));
+  } catch (err) { next(err); }
+});
+
+watchRouter.get('/search/analysis', async (req, res, next) => {
+  try {
+    res.json(await service.savedAnalyses(req.user.id));
+  } catch (err) { next(err); }
+});
+
+watchRouter.get('/search/analysis/:id', async (req, res, next) => {
+  try {
+    res.json(await service.getSavedAnalysis(req.user.id, req.params.id));
+  } catch (err) { next(err); }
+});
+
+watchRouter.put('/search/analysis/:id/explanation', async (req, res, next) => {
+  try {
+    res.json(await service.updateSavedExplanation(req.user.id, req.params.id, updateExplanationSchema.parse(req.body).explanation));
+  } catch (err) { next(err); }
+});
+
+// Raffina un'analisi salvata: sostituisce il thread di approfondimenti
+watchRouter.put('/search/analysis/:id/followups', async (req, res, next) => {
+  try {
+    res.json(await service.updateSavedFollowups(req.user.id, req.params.id, updateFollowupsSchema.parse(req.body).followups));
+  } catch (err) { next(err); }
+});
+
+watchRouter.delete('/search/analysis/:id', async (req, res, next) => {
+  try {
+    res.json(await service.deleteSavedAnalysis(req.user.id, req.params.id));
+  } catch (err) { next(err); }
+});
+
+// Cerca → «Spiega in parole semplici» un'analisi (riassunto chiaro e senza gergo)
+watchRouter.post('/search/explain', async (req, res, next) => {
+  try {
+    res.json(await service.explainAnalysis(explainSchema.parse(req.body).report));
+  } catch (err) { next(err); }
+});
+
+// Cerca → raffina un'analisi con una domanda di approfondimento (risposta con fonti citate)
+watchRouter.post('/search/followup', async (req, res, next) => {
+  try {
+    res.json(await service.followUpAnalysis(followupQuerySchema.parse(req.body), req.user.id, reveal(req)));
   } catch (err) { next(err); }
 });
 

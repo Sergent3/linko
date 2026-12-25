@@ -22,7 +22,9 @@ export const CREDENTIALS_CHANGED_EVENT = 'linko:credentials-changed';
 
 const NAV = [
   { href: '/bookmarks', label: 'Segnalibri', icon: Bookmark },
-  { href: '/updates', label: 'Aggiornamenti', icon: Rss },
+  // «Aggiornamenti» apre la Rivista; resta attivo su tutte le pagine /updates/* tranne la Cerca (match più lungo)
+  { href: '/updates/magazine', label: 'Aggiornamenti', icon: Rss, match: '/updates' },
+  { href: '/updates/cerca', label: 'Cerca', icon: Search },
 ] as const;
 
 const THEMES: { id: ThemeChoice; label: string; icon: typeof Sun }[] = [
@@ -33,6 +35,13 @@ const THEMES: { id: ThemeChoice; label: string; icon: typeof Sun }[] = [
 
 export default function AppHeader() {
   const pathname = usePathname();
+  // Voce di navigazione attiva: il prefisso più lungo che combacia (così /updates/cerca non accende anche /updates)
+  const activeNav = NAV
+    .filter((n) => { const m = 'match' in n ? n.match : n.href; return pathname === m || pathname.startsWith(`${m}/`); })
+    .reduce<{ href: string; len: number } | undefined>((best, n) => {
+      const len = ('match' in n ? n.match : n.href).length;
+      return !best || len > best.len ? { href: n.href, len } : best;
+    }, undefined)?.href;
   const { user, logout } = useAuth();
   const ui = useUI();
   const [unread, setUnread] = useState(0);
@@ -102,12 +111,13 @@ export default function AppHeader() {
 
       <nav aria-label="Sezioni" className="tabs ml-1 sm:ml-3">
         {NAV.map(({ href, label, icon: Icon }) => {
-          const active = pathname.startsWith(href);
+          // Vince il prefisso più lungo che combacia: su /updates/cerca si accende «Cerca», non «Aggiornamenti»
+          const active = href === activeNav;
           return (
             <Link key={href} href={href} className="tab" aria-current={active ? 'page' : undefined}>
               <Icon size={14} aria-hidden="true" />
               <span className="hidden sm:inline">{label}</span>
-              {href === '/updates' && unread > 0 && (
+              {href === '/updates/magazine' && unread > 0 && (
                 <span className="badge" aria-label={`${unread} non letti`}>{unread > 99 ? '99+' : unread}</span>
               )}
             </Link>

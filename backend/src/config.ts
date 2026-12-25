@@ -21,6 +21,10 @@ const envSchema = z.object({
   DEEPSEEK_MODEL: z.string().default('deepseek-chat'),
   // Motore di ricerca per "Cerca simili sul web" (SearXNG, rete docker searxng_searxng)
   SEARXNG_URL: z.string().url().default('http://searxng:8080'),
+  // Ricerca sui social tramite QuanticData SERP API (facoltativa: senza chiave si usa solo SearXNG).
+  // Il tetto mensile di chiamate tiene la spesa dentro la quota gratuita dell'account (2 $ = 1000 chiamate).
+  QUANTICDATA_API_KEY: z.string().optional(),
+  QUANTICDATA_MONTHLY_CALLS: z.coerce.number().int().min(0).default(900),
 });
 
 const parsed = envSchema.safeParse(process.env);

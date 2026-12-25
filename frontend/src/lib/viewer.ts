@@ -43,3 +43,11 @@ export function viewerSourceHref(sourceId: string, back = '/updates'): string {
 export function viewerItemHref(itemId: string, back = '/updates'): string {
   return `${viewerBase()}/viewer/view?item=${encodeURIComponent(itemId)}&back=${encodeURIComponent(back)}`;
 }
+
+/**
+ * Indirizzo arbitrario (es. un risultato della Cerca) aperto nel viewer remoto.
+ * Usa il profilo del viewer con i login reali; il server blocca gli indirizzi interni.
+ */
+export function viewerUrlHref(url: string, back = '/updates/cerca'): string {
+  return `${viewerBase()}/viewer/view?url=${encodeURIComponent(url)}&back=${encodeURIComponent(back)}`;
+}

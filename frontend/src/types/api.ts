@@ -287,6 +287,118 @@ export interface MagazineResponse {
   mustRead?: { total: number; items: MagazineItem[] };
 }
 
+/** Cerca: un risultato unificato (web o archivio personale). ref = numero stabile per le citazioni [n]. */
+export interface SearchResult {
+  ref: number;
+  kind: 'web' | 'bookmark' | 'item';
+  url: string;
+  title: string;
+  titleIt: string | null;
+  snippet: string;
+  site: string;
+  /** Immagine del risultato (SearXNG img_src, og:image o copertina), se disponibile. */
+  image: string | null;
+  /** Il dominio è già tra le fonti seguite o i segnalibri. */
+  known: 'source' | 'bookmark' | null;
+  /** Solo kind=bookmark. */
+  bookmarkId?: string;
+  folder?: string | null;
+  /** Solo kind=item. */
+  itemId?: string;
+  sourceName?: string | null;
+  listedAt?: string | null;
+}
+
+/** Immagine trovata sul tema (categoria images di SearXNG). */
+export interface WebImage { src: string; title: string; url: string }
+
+/** Cerca: risposta sintetica (DeepSeek) con citazioni [ref] + risultati ordinati per pertinenza. */
+export interface SearchResponse {
+  query: string;
+  /** true se DeepSeek ha prodotto la risposta sintetica. */
+  answered: boolean;
+  answer: string | null;
+  concepts: string[][];
+  /** Quanti dei primi "results" sono stati giudicati pertinenti da DeepSeek. */
+  kept: number;
+  results: SearchResult[];
+  images: WebImage[];
+}
+
+/** Analisi completa in stile rassegna scientifica, con citazioni [n] alle fonti. */
+export interface AnalysisReport {
+  title: string;
+  abstract: string;
+  keyFindings: string[];
+  sections: { heading: string; body: string }[];
+  examples: string[];
+  /** Tabelle di confronto/dati (assenti nelle analisi salvate prima della loro introduzione). */
+  tables?: { title: string; columns: string[]; rows: string[][] }[];
+}
+
+/** Una voce della cronologia della Cerca. */
+export interface SearchHistoryEntry { id: string; query: string; updatedAt: string }
+
+/** Cerca → solo immagini. */
+export interface ImagesResponse { query: string; images: WebImage[] }
+
+/** Cerca → solo documenti PDF. */
+export interface PdfResponse { query: string; results: SearchResult[] }
+
+/** Cerca → video. */
+export interface WebVideo { url: string; title: string; snippet: string; site: string; thumbnail: string | null; duration: string | null; author: string | null; publishedAt: string | null }
+export interface VideosResponse { query: string; videos: WebVideo[] }
+
+/** Cerca → post e discussioni dai social. */
+export interface SocialPost { url: string; title: string; snippet: string; site: string; network: string; publishedAt: string | null; image: string | null }
+/** Stato dell'API di ricerca usata per i social: chiamate del mese, tetto e motivo dell'eventuale blocco. */
+export interface SerpUsage { enabled: boolean; used: number; limit: number; blocked: 'quota' | 'key' | null }
+export interface SocialResponse { query: string; posts: SocialPost[]; api?: SerpUsage }
+
+/** Cerca → servizi .onion (dark web, via Tor). */
+export interface OnionResult { url: string; title: string; snippet: string; site: string; lastSeen: string | null; engines: string[] }
+export interface OnionResponse { query: string; results: OnionResult[] }
+
+export interface AnalysisResponse {
+  query: string;
+  /** true se DeepSeek ha prodotto il report. */
+  analyzed: boolean;
+  report: AnalysisReport | null;
+  concepts: string[][];
+  sources: SearchResult[];
+  images: WebImage[];
+  /** Presenti solo quando l'analisi arriva da quelle salvate. */
+  id?: string;
+  savedAt?: string;
+  /** Spiegazione «in parole semplici» salvata con l'analisi. */
+  explanation?: SimpleExplanation | null;
+  /** Thread di approfondimenti salvato con l'analisi. */
+  followups?: AnalysisFollowup[];
+}
+
+/** Una voce dell'elenco delle analisi salvate. */
+export interface SavedAnalysisEntry { id: string; query: string; title: string; createdAt: string }
+
+/** Spiegazione «in parole semplici» di un'analisi. */
+export interface SimpleExplanation { tldr: string; points: string[] }
+
+/** Un approfondimento = una nuova analisi completa generata da una domanda, tenuta accanto alla precedente. */
+export interface AnalysisFollowup {
+  question: string;
+  report: AnalysisReport | null;
+  sources: SearchResult[];
+  images: WebImage[];
+  createdAt: string;
+}
+
+/** Risposta della generazione di un approfondimento (una nuova analisi). */
+export interface FollowupResponse {
+  question: string;
+  report: AnalysisReport | null;
+  sources: SearchResult[];
+  images: WebImage[];
+}
+
 /** Pro e contro di un articolo (DeepSeek). */
 export interface ProCon { thesis: string; pro: string[]; contro: string[]; verify: string[]; counterQuery: string; cached: boolean }
 

@@ -222,9 +222,68 @@ export const categoryAllLimitSchema = z.object({
   limit: z.number().int().min(1).max(60).nullable(),
 });
 
+export const searchSchema = z.object({ q: z.string().trim().min(1).max(200) });
+
+// «Spiega in parole semplici»: riassunto chiaro + punti
+export const simpleExplanationSchema = z.object({
+  tldr: z.string().max(1500).default(''),
+  points: z.array(z.string().max(500)).max(10).default([]),
+});
+
+// Il report strutturato di un'analisi (riusato da save, explain e approfondimenti)
+export const reportSchema = z.object({
+  title: z.string().max(300).default(''),
+  abstract: z.string().max(4000).default(''),
+  keyFindings: z.array(z.string().max(600)).max(16).default([]),
+  sections: z.array(z.object({ heading: z.string().max(200), body: z.string().max(8000) })).max(14).default([]),
+  examples: z.array(z.string().max(800)).max(16).default([]),
+  tables: z.array(z.object({
+    title: z.string().max(300).default(''),
+    columns: z.array(z.string().max(300)).min(1).max(8),
+    rows: z.array(z.array(z.string().max(600)).max(8)).max(20),
+  })).max(6).default([]),
+});
+
+// Un approfondimento = una NUOVA analisi completa generata da una domanda, tenuta accanto alla precedente
+export const analysisFollowupSchema = z.object({
+  question: z.string().max(500).default(''),
+  report: reportSchema.nullable().default(null),
+  sources: z.array(z.record(z.unknown())).max(60).default([]),
+  images: z.array(z.record(z.unknown())).max(60).default([]),
+  createdAt: z.string().max(40).default(''),
+});
+
+// Salvataggio di un'analisi approfondita (il client rimanda ciò che vede)
+export const saveAnalysisSchema = z.object({
+  query: z.string().trim().min(1).max(200),
+  report: reportSchema,
+  sources: z.array(z.record(z.unknown())).max(60).default([]),
+  images: z.array(z.record(z.unknown())).max(60).default([]),
+  explanation: simpleExplanationSchema.nullish(),
+  followups: z.array(analysisFollowupSchema).max(50).nullish(),
+});
+
+// «Spiega in parole semplici»: riceve lo stesso report dell'analisi
+export const explainSchema = z.object({ report: reportSchema });
+
+// Aggiorna la spiegazione di un'analisi già salvata
+export const updateExplanationSchema = z.object({ explanation: simpleExplanationSchema });
+
+// Genera una risposta di approfondimento (raffinamento) per un'analisi
+export const followupQuerySchema = z.object({
+  question: z.string().trim().min(1).max(300),
+  query: z.string().trim().min(1).max(200),
+  reportTitle: z.string().max(300).optional(),
+  reportAbstract: z.string().max(4000).optional(),
+});
+
+// Salva/sostituisce il thread di approfondimenti di un'analisi salvata
+export const updateFollowupsSchema = z.object({ followups: z.array(analysisFollowupSchema).max(50) });
+
 export const webCheckSchema = z.object({ url: z.string().url().max(2000) });
 export const webFollowSchema = z.object({
-  itemId: z.string().cuid(),
+  // Assente quando si segue un risultato della Cerca (non nasce da un aggiornamento)
+  itemId: z.string().cuid().optional(),
   url: z.string().url().max(2000),
   name: z.string().trim().max(200).optional(),
   // Presente se si segue il sito di un articolo trovato: l'articolo va nei preferiti, sotto il sito
