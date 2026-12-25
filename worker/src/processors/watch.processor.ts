@@ -716,6 +716,11 @@ async function content(url: string, userId: string): Promise<ItemContent> {
   // Prima il feed: è più veloce e funziona anche dove il sito blocca le pagine al server
   const fromFeed = await contentFromFeed(url, userId).catch(() => null);
   if (fromFeed) return fromFeed;
+  return pageContent(url, userId);
+}
+
+/** Post o articolo letto dalla pagina (non dal feed). */
+async function pageContent(url: string, userId: string): Promise<ItemContent> {
   const auths = await loadAuths(userId);
   const page = await fetchPage(url, auths);
   await assessAuth(page, auths);
@@ -753,8 +758,13 @@ async function cover(url: string, userId: string): Promise<{ url: string; image?
     const image = extractContent(page.html, page.url, url).image;
     if (image || !post) return { url: page.url, image };
   }
-  const full = await content(url, userId);
-  return { url: full.url, image: full.image };
+  // Dalla pagina intera, non dal feed: la voce del feed porta il testo ma spesso nessuna
+  // immagine, e la copertina (og:image oltre il prefisso, es. latribune.fr) andava persa.
+  // Il feed resta l'ultima riserva, se la pagina non si legge o non ha immagini.
+  const full = await pageContent(url, userId).catch(() => null);
+  if (full?.image) return { url: full.url, image: full.image };
+  const fromFeed = await contentFromFeed(url, userId).catch(() => null);
+  return { url: full?.url ?? url, image: fromFeed?.image };
 }
 
 // ── Telegram (configurazione dalle impostazioni) ───────────────────────────────

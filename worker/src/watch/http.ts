@@ -7,7 +7,9 @@
  */
 
 import dns from 'dns/promises';
+import http2 from 'http2';
 import net from 'net';
+import zlib from 'zlib';
 import axios from 'axios';
 import { config } from '../config';
 import {
@@ -21,7 +23,20 @@ export const SCRAPING_HEADERS = {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'it-IT,it;q=0.9,en;q=0.8',
+  // Chrome le manda sempre: alcuni siti rispondono 403 a uno User-Agent Chrome che ne è privo
+  // (notiziegeopolitiche.net). Devono combaciare con la versione dello User-Agent qui sopra.
+  'sec-ch-ua': '"Chromium";v="155", "Google Chrome";v="155", "Not?A_Brand";v="99"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
 };
+
+/** User-Agent di un accesso salvato (un altro browser): le indicazioni di Chrome non valgono più. */
+function useAuthAgent(headers: Record<string, string>, userAgent: string): void {
+  headers['User-Agent'] = userAgent;
+  delete headers['sec-ch-ua'];
+  delete headers['sec-ch-ua-mobile'];
+  delete headers['sec-ch-ua-platform'];
+}
 
 // Alcuni siti (Ghost, WordPress…) fanno content-negotiation: con Accept text/html
 // servono la pagina invece del feed, anche su /rss/. Per gli URL da feed chiediamo XML.
@@ -169,8 +184,78 @@ function rememberedBrowser(host: string): boolean {
   return true;
 }
 
-type Route = 'direct' | 'proxy' | 'tor';
-const ROUTE_NAMES: Record<Route, string> = { direct: 'diretta', proxy: 'proxy residenziale', tor: 'Tor' };
+type Route = 'direct' | 'h2' | 'proxy' | 'tor';
+const ROUTE_NAMES: Record<Route, string> = { direct: 'diretta', h2: 'HTTP/2 da browser', proxy: 'proxy residenziale', tor: 'Tor' };
+
+// Cloudflare (e simili) riconosce il client anche da come apre la connessione: HTTP/1.1 con
+// i cifrari di Node viene fermato con la verifica (403) su siti che a un browser rispondono
+// subito. La stessa richiesta in HTTP/2, coi cifrari nell'ordine di Chrome, passa: è la prima
+// riserva, sempre dal VPS e in pochi ms, prima di proxy, Tor e browser (decine di secondi).
+const CHROME_CIPHERS = [
+  'TLS_AES_128_GCM_SHA256', 'TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256',
+  'ECDHE-ECDSA-AES128-GCM-SHA256', 'ECDHE-RSA-AES128-GCM-SHA256', 'ECDHE-ECDSA-AES256-GCM-SHA384',
+  'ECDHE-RSA-AES256-GCM-SHA384', 'ECDHE-ECDSA-CHACHA20-POLY1305', 'ECDHE-RSA-CHACHA20-POLY1305',
+  'ECDHE-RSA-AES128-SHA', 'ECDHE-RSA-AES256-SHA', 'AES128-GCM-SHA256', 'AES256-GCM-SHA384', 'AES128-SHA', 'AES256-SHA',
+].join(':');
+const H2_MEMORY_MS = 6 * 3_600_000;
+const needsH2 = new Map<string, number>();
+
+function rememberedH2(host: string): boolean {
+  const until = needsH2.get(host);
+  if (!until) return false;
+  if (until < Date.now()) { needsH2.delete(host); return false; }
+  return true;
+}
+
+function decompress(body: Buffer, encoding: string): Buffer {
+  const limit = { maxOutputLength: MAX_BYTES };
+  if (encoding === 'br') return zlib.brotliDecompressSync(body, limit);
+  if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.gunzipSync(body, limit);
+  if (encoding === 'deflate') return zlib.inflateSync(body, limit);
+  return body;
+}
+
+/** GET in HTTP/2 con l'impronta di connessione di un browser. Stessa forma di risposta di axios. */
+function getH2(url: URL, headers: Record<string, string>, prefixBytes?: number) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return new Promise<{ status: number; headers: any; data: Buffer }>((resolve, reject) => {
+    const session = http2.connect(url.origin, { ciphers: CHROME_CIPHERS, ecdhCurve: 'X25519:P-256:P-384' });
+    let done = false;
+    const finish = (fn: () => void) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      session.destroy();
+      fn();
+    };
+    const fail = (err: Error) => finish(() => reject(err));
+    const timer = setTimeout(() => fail(Object.assign(new Error('timeout HTTP/2'), { code: 'ETIMEDOUT' })), config.SCRAPING_TIMEOUT_MS);
+    session.on('error', fail);
+    const h: Record<string, string> = { ':method': 'GET', ':path': url.pathname + url.search, 'accept-encoding': 'gzip, deflate, br' };
+    for (const [k, v] of Object.entries(headers)) h[k.toLowerCase()] = v;
+    const req = session.request(h);
+    let status = 0;
+    let resHeaders: Record<string, unknown> = {};
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('response', (hh) => { status = Number(hh[':status']); resHeaders = hh; });
+    req.on('data', (c: Buffer) => {
+      size += c.length;
+      if (size > MAX_BYTES) return fail(new Error('risposta troppo grande'));
+      chunks.push(c);
+    });
+    req.on('error', fail);
+    req.on('end', () => finish(() => {
+      try {
+        const body = decompress(Buffer.concat(chunks), String(resHeaders['content-encoding'] ?? '').toLowerCase());
+        resolve({ status, headers: resHeaders, data: prefixBytes ? body.subarray(0, prefixBytes) : body });
+      } catch (err) {
+        reject(err);
+      }
+    }));
+    req.end();
+  });
+}
 
 const COVER_BYTES = 96 * 1024;
 
@@ -181,6 +266,7 @@ function bodyBuffer(data: ArrayBuffer | Buffer | undefined): Buffer {
 }
 
 function getVia(url: URL, headers: Record<string, string>, via: Route, prefixBytes?: number) {
+  if (via === 'h2') return getH2(url, headers, prefixBytes);
   const agent = via === 'proxy' ? proxyAgent() : via === 'tor' ? torAgent() : undefined;
   const timeout = via === 'tor' ? Math.max(config.SCRAPING_TIMEOUT_MS, TOR_TIMEOUT_MS) : config.SCRAPING_TIMEOUT_MS;
   const base = {
@@ -223,8 +309,8 @@ function getVia(url: URL, headers: Record<string, string>, via: Route, prefixByt
 }
 
 /**
- * GET di un singolo hop: diretta, poi proxy residenziale, poi Tor quando il sito
- * blocca il VPS; un dominio passato da un'uscita di riserva riparte da quella.
+ * GET di un singolo hop: diretta, poi HTTP/2 "da browser", poi proxy residenziale, poi Tor
+ * quando il sito blocca il VPS; un dominio passato da un'uscita di riserva riparte da quella.
  * Proxy e Tor solo su https (o senza cookie): in chiaro leggerebbero la sessione.
  */
 async function getWithFallback(url: URL, headers: Record<string, string>, withCookie: boolean, prefixBytes?: number) {
@@ -232,12 +318,14 @@ async function getWithFallback(url: URL, headers: Record<string, string>, withCo
   if (isOnion(url.hostname)) return getVia(url, headers, 'tor', prefixBytes);
   const relayOk = url.protocol === 'https:' || !withCookie;
   const routes: Route[] = ['direct'];
+  if (url.protocol === 'https:') routes.push('h2');
   if (relayOk && proxyAvailable()) routes.push('proxy');
   if (relayOk) routes.push('tor');
   // Prima l'uscita che ha funzionato di recente per questo dominio
   const preferred: Route = routes.includes('proxy') && rememberedProxy(url.hostname)
     ? 'proxy'
-    : relayOk && rememberedTor(url.hostname) ? 'tor' : 'direct';
+    : relayOk && rememberedTor(url.hostname) ? 'tor'
+      : routes.includes('h2') && rememberedH2(url.hostname) ? 'h2' : 'direct';
   const order = [preferred, ...routes.filter((r) => r !== preferred)];
 
   const get = (via: Route) => getVia(url, headers, via, prefixBytes);
@@ -272,6 +360,7 @@ async function getWithFallback(url: URL, headers: Record<string, string>, withCo
         console.log(`[watch] ${url.hostname}: ${ROUTE_NAMES[preferred]} non passa (${reason}), uso ${ROUTE_NAMES[via]}`);
         if (via === 'proxy') rememberProxy(url.hostname);
         if (via === 'tor') rememberTor(url.hostname);
+        if (via === 'h2') needsH2.set(url.hostname, Date.now() + H2_MEMORY_MS);
         if (via !== 'direct') needsBrowser.delete(url.hostname);
       }
       return res;
@@ -314,7 +403,7 @@ export async function fetchPage(rawUrl: string, auths: SiteAuth[] = []): Promise
     if (FEED_PATH.test(url.pathname + url.search)) headers.Accept = FEED_ACCEPT;
     if (auth && jar) {
       headers.Cookie = [...jar].map(([n, v]) => `${n}=${v}`).join('; ');
-      if (auth.userAgent) headers['User-Agent'] = auth.userAgent;
+      if (auth.userAgent) useAuthAgent(headers, auth.userAgent);
     }
     const res = await getWithFallback(url, headers, !!auth);
     const setCookie = res.headers['set-cookie'];
@@ -365,7 +454,7 @@ export async function fetchCover(rawUrl: string, auths: SiteAuth[] = []): Promis
     const headers: Record<string, string> = { ...SCRAPING_HEADERS };
     if (auth && jar) {
       headers.Cookie = [...jar].map(([n, v]) => `${n}=${v}`).join('; ');
-      if (auth.userAgent) headers['User-Agent'] = auth.userAgent;
+      if (auth.userAgent) useAuthAgent(headers, auth.userAgent);
     }
     const res = await getWithFallback(url, headers, !!auth, COVER_BYTES);
     const setCookie = res.headers['set-cookie'];

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../config', () => ({ config: {} }));
-import { clampText, dropCutTail, dropFragment, finishSentence, looksItalian, packSummary, parseBullets, parseSummary, plainText, unpackSummary } from './summary';
+import { clampText, dropCutTail, dropFragment, finishSentence, formatBrief, looksItalian, packSummary, parseBullets, parseSummary, plainText, unpackSummary } from './summary';
 
 describe('parseBullets', () => {
   it('toglie i segni di elenco e il grassetto', () => {
@@ -137,5 +137,31 @@ describe('dropCutTail', () => {
   it('lascia stare un riassunto già completo', () => {
     const s = dropCutTail({ bullets: ['Punto uno.', 'Punto due.'], conclusion: 'Tutto chiaro.' });
     expect(s).toEqual({ bullets: ['Punto uno.', 'Punto due.'], conclusion: 'Tutto chiaro.' });
+  });
+});
+
+describe('formatBrief', () => {
+  it('tiene il paragrafo su una riga e i punti uno per riga', () => {
+    const out = formatBrief('La Cina compra 20 aerei\nrussi Il-78.\n\n- Prime consegne nel **2027**.\n* È il primo acquisto da dieci anni.\n1. Mosca riduce il deficit commerciale.');
+    expect(out.split('\n')).toEqual([
+      'La Cina compra 20 aerei russi Il-78.',
+      '- Prime consegne nel 2027.',
+      '- È il primo acquisto da dieci anni.',
+      '- Mosca riduce il deficit commerciale.',
+    ]);
+  });
+  it('senza punti resta il solo paragrafo', () => {
+    expect(formatBrief('Una frase. Un\'altra frase.')).toBe('Una frase. Un\'altra frase.');
+  });
+  it('al più sette punti', () => {
+    const out = formatBrief(`Concetto.\n${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `- Punto ${n}.`).join('\n')}`);
+    expect(out.split('\n')).toHaveLength(8);
+  });
+  it('risposta fermata dal limite: via il punto rimasto a metà', () => {
+    const out = formatBrief('Concetto.\n- Primo punto.\n- Secondo punto rimasto a', true);
+    expect(out).toBe('Concetto.\n- Primo punto.');
+  });
+  it('risposta di soli punti: il primo fa da paragrafo', () => {
+    expect(formatBrief('- Primo.\n- Secondo.')).toBe('Primo.\n- Secondo.');
   });
 });

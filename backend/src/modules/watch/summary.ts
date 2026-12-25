@@ -196,20 +196,42 @@ async function chatRaw(messages: { role: string; content: string }[], maxTokens 
 
 const BRIEF_SYSTEM = [
   'Sei un assistente che scrive sempre e solo in italiano.',
-  'In due o tre frasi dici di cosa tratta l\'articolo: l\'argomento, il punto principale e un dettaglio o dato rilevante, così che il lettore capisca subito se gli interessa e cosa ci troverà.',
-  'Resta un riassunto breve e scorrevole, non un elenco di tutti i punti.',
-  'Qualunque sia la lingua dell\'articolo, rispondi in italiano. Niente elenco, niente formule come "l\'articolo parla di": vai diretto al contenuto.',
+  'Devi far capire a chi non ha letto l\'articolo qual è il suo concetto, così che decida se aprirlo.',
+  'Prima scrivi un paragrafo di due o tre frasi che dice il concetto in modo diretto e completo: che cosa è successo o che cosa sostiene l\'autore, chi è coinvolto e perché conta. Deve reggersi da solo, senza dare per noto il titolo, dare anche il contesto che serve a capirlo (da dove nasce la notizia, qual è la posta in gioco) e restare entro 100 parole.',
+  'Poi scrivi da 5 a 7 punti, uno per riga, ciascuno che inizia con "- ": i fatti che sostengono o spiegano il concetto (cause, numeri, nomi, date, come funziona, conseguenze, posizioni contrarie). Ogni punto è una o due frasi complete (fino a 45 parole) e aggiunge qualcosa che il paragrafo non dice: oltre al fatto, spiega il perché o la conseguenza. Segui l\'ordine del ragionamento dell\'articolo e copri anche i dettagli che lo rendono concreto (dati, esempi, citazioni rilevanti), fino alle conclusioni.',
+  'Sii concreto: usa i nomi, le cifre e i termini dell\'articolo. Spiega in poche parole sigle e termini tecnici poco noti. Scrivi i numeri come si usa in italiano (184.778, non "1.84 lakh" o "1,84,778").',
+  'Vai diretto al contenuto: non descrivere l\'articolo ("l\'articolo parla di", "l\'articolo analizza", "è un\'intervista a") e non usare formule come "il punto centrale è" o "un dato rilevante è".',
+  'Attieniti al testo: non aggiungere nulla che non sia scritto nell\'articolo. Niente titoli, grassetti o commenti.',
+  'Qualunque sia la lingua dell\'articolo, rispondi in italiano.',
 ].join(' ');
-const BRIEF_REMINDER = 'Ora scrivi in italiano, in due o tre frasi, di cosa tratta e qual è il punto principale.';
+const BRIEF_REMINDER = 'Ora scrivi in italiano: prima il paragrafo con il concetto e il suo contesto (due o tre frasi), poi 5-7 punti dettagliati che iniziano con "- ", con i fatti, le cause e le conseguenze che lo spiegano.';
+const BRIEF_BULLET = /^([-*•·]|\d+[.)])\s+/;
 
-/** Ripulisce il brief: niente elenchi/grassetto, una riga sola, lunghezza contenuta. */
-function cleanBrief(answer: string): string {
-  return answer
-    .split('\n').map((l) => l.trim().replace(/^([-*•·]|\d+[.)])\s+/, '')).filter(Boolean).join(' ')
-    .replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+/**
+ * Mette in forma il brief: il paragrafo del concetto su una riga, poi i punti (al più 7),
+ * una riga ciascuno con "- " davanti. Senza punti resta il solo paragrafo, come nei brief
+ * salvati prima. cut = risposta fermata dal limite: via il pezzo rimasto a metà.
+ */
+export function formatBrief(answer: string, cut = false): string {
+  const lines = answer.split('\n').map((l) => l.trim().replace(/\*\*/g, '')).filter(Boolean);
+  const lead: string[] = [];
+  let bullets: string[] = [];
+  for (const l of lines) {
+    if (BRIEF_BULLET.test(l)) bullets.push(l.replace(BRIEF_BULLET, '').replace(/\s+/g, ' ').trim());
+    else if (bullets.length === 0) lead.push(l);
+    else bullets[bullets.length - 1] += ` ${l}`; // riga andata a capo dentro un punto
+  }
+  if (cut && bullets.length > 0 && !ENDS_CLEAN.test(bullets[bullets.length - 1])) bullets.pop();
+  bullets = bullets.filter(Boolean).slice(0, 7).map((p) => finishSentence(p, 450, 650));
+  let text = lead.join(' ').replace(/\s+/g, ' ').trim();
+  if (cut && bullets.length === 0) text = dropFragment(text);
+  text = finishSentence(text, 900, 1500);
+  // Risposta di soli punti: il primo fa da paragrafo
+  if (!text && bullets.length > 0) text = bullets.shift()!;
+  return [text, ...bullets.map((p) => `- ${p}`)].filter(Boolean).join('\n');
 }
 
-/** Riassunto breve "di cosa tratta" (2-3 frasi). Più corto ed economico di summarize(). */
+/** Riassunto per decidere se aprire l'articolo: il concetto in un paragrafo e 5-7 punti dettagliati che lo spiegano. */
 export async function summarizeBrief(title: string, text: string): Promise<string> {
   if (!config.DEEPSEEK_API_KEY) throw new AppError(503, 'Riassunto non disponibile: manca DEEPSEEK_API_KEY nel server');
   const body = clampText(text);
@@ -217,15 +239,14 @@ export async function summarizeBrief(title: string, text: string): Promise<strin
   const raw = await chatRaw([
     { role: 'system', content: BRIEF_SYSTEM },
     { role: 'user', content: `Titolo: ${title}\n\n${body}\n\n---\n${BRIEF_REMINDER}` },
-  ], 800);
-  // Fermato dal limite: via la frase rimasta a metà. Altrimenti la frase in corso si lascia finire.
-  let brief = finishSentence(raw.cut ? dropFragment(cleanBrief(raw.text)) : cleanBrief(raw.text));
+  ], 1800);
+  let brief = formatBrief(raw.text, raw.cut);
   if (!brief) throw new AppError(502, 'DeepSeek ha risposto senza riassunto');
   if (!looksItalian(brief)) {
-    const translated = finishSentence(cleanBrief(await chat([
-      { role: 'system', content: 'Traduci in italiano, nelle stesse frasi. Rispondi solo con la traduzione.' },
+    const translated = formatBrief(await chat([
+      { role: 'system', content: 'Traduci in italiano queste righe. Mantieni le stesse righe: quelle che iniziano con "- " restano punti che iniziano con "- ". Rispondi solo con la traduzione.' },
       { role: 'user', content: brief },
-    ], 800).catch(() => '')));
+    ], 1800).catch(() => ''));
     if (translated) brief = translated;
   }
   return brief;

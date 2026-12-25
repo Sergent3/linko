@@ -18,8 +18,9 @@ interface Props {
 }
 
 /**
- * Finestra con un riassunto brevissimo ("di cosa tratta", 1-2 frasi), su richiesta
- * e senza aprire l'articolo: giusto per decidere se leggerlo. Il brief resta salvato
+ * Finestra con un riassunto breve, su richiesta e senza aprire l'articolo, per decidere
+ * se leggerlo: il concetto in un paragrafo e, sotto, i punti che lo spiegano (le righe
+ * del brief che iniziano con "- "; i brief più vecchi hanno solo il paragrafo). Il brief resta salvato
  * sul server, separato dal riassunto a punti dell'anteprima.
  */
 export default function SummaryModal({ item, onClose, onOpenArticle }: Props) {
@@ -27,6 +28,9 @@ export default function SummaryModal({ item, onClose, onOpenArticle }: Props) {
   const [brief, setBrief] = useState<string | null>(cache.get(item.id) ?? null);
   const [loading, setLoading] = useState(!cache.has(item.id));
   const [error, setError] = useState('');
+  const lines = (brief ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const lead = lines.filter((l) => !l.startsWith('- ')).join(' ');
+  const points = lines.filter((l) => l.startsWith('- ')).map((l) => l.slice(2));
 
   async function load(force = false) {
     setLoading(true);
@@ -52,7 +56,7 @@ export default function SummaryModal({ item, onClose, onOpenArticle }: Props) {
     <Modal
       title="Riassunto"
       onClose={onClose}
-      width={560}
+      width={680}
       footer={
         <>
           {brief && (
@@ -88,7 +92,14 @@ export default function SummaryModal({ item, onClose, onOpenArticle }: Props) {
       )}
 
       {brief && !loading && (
-        <p className="summary-modal-lead">{brief}</p>
+        <>
+          {lead && <p className="summary-modal-lead">{lead}</p>}
+          {points.length > 0 && (
+            <ul className="summary-modal-points">
+              {points.map((p, i) => <li key={i}>{p}</li>)}
+            </ul>
+          )}
+        </>
       )}
     </Modal>
   );

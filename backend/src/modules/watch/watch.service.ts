@@ -1354,7 +1354,8 @@ export async function itemContent(id: string, userId: string) {
   if (!item.imageCheckedAt) {
     await prisma.watchItem.update({ where: { id }, data: { image: cleanImageUrl(raw.image, raw.url), imageCheckedAt: new Date() } }).catch(() => {});
   }
-  return { ...raw, image: publicImage(raw.image), html: rewriteOnionImages(sanitizeContent(raw.html, raw.url)) };
+  // Testo preso dal feed senza immagine: nell'anteprima resta la copertina già nota dell'elemento
+  return { ...raw, image: publicImage(raw.image ?? item.image ?? undefined), html: rewriteOnionImages(sanitizeContent(raw.html, raw.url)) };
 }
 
 /** Riassunto a punti dell'elemento: si fa una volta sola e resta salvato. */
@@ -1741,7 +1742,7 @@ export async function searchAll(dto: { q: string }, userId: string, revealHidden
   for (const it of itemsRes.data) {
     results.push({
       ref: ++ref, kind: 'item', url: it.url, title: it.title, titleIt: it.titleIt ?? null,
-      snippet: (it.summaryBrief ?? '').slice(0, 280), site: siteOf(it.url),
+      snippet: (it.summaryBrief ?? '').replace(/\n- /g, ' ').slice(0, 280), site: siteOf(it.url),
       image: it.image ? publicImage(it.image) : null, known: 'source',
       itemId: it.id, sourceName: it.source?.name ?? null,
       listedAt: it.listedAt instanceof Date ? it.listedAt.toISOString() : (it.listedAt ?? null),
@@ -1839,7 +1840,7 @@ export async function analyze(dto: { q: string }, userId: string, revealHidden =
   for (const it of itemsRes.data) {
     sources.push({
       ref: ++ref, kind: 'item', url: it.url, title: it.title, titleIt: it.titleIt ?? null,
-      snippet: (it.summaryBrief ?? '').slice(0, 280), site: siteOf(it.url), image: it.image ? publicImage(it.image) : null,
+      snippet: (it.summaryBrief ?? '').replace(/\n- /g, ' ').slice(0, 280), site: siteOf(it.url), image: it.image ? publicImage(it.image) : null,
       known: 'source', itemId: it.id, sourceName: it.source?.name ?? null, text: it.summaryBrief ?? it.title,
     });
   }

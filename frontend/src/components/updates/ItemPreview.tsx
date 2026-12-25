@@ -8,8 +8,8 @@ import { translateHtml, translateTexts } from '@/lib/translate';
 import { useViewerAvailable, viewerItemHref } from '@/lib/viewer';
 import { rememberViewerPreview } from '@/lib/viewer-return';
 import ProxyOpenButton from '@/components/ui/ProxyOpenButton';
-import WebSimilar from '@/components/updates/WebSimilar';
-import ProConPanel from '@/components/updates/ProConPanel';
+import WebSimilar, { takeWebSimilarReturn } from '@/components/updates/WebSimilar';
+import ProConPanel, { takeProConReturn } from '@/components/updates/ProConPanel';
 import PaperPanel from '@/components/updates/PaperPanel';
 import { ItemTags } from '@/components/updates/SearchChips';
 import { ITEM_TAGGED_EVENT, OPEN_CHIP_EVENT, type ItemTaggedDetail } from '@/components/updates/SelectionTagger';
@@ -127,7 +127,8 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
   const [summaryError, setSummaryError] = useState('');
   // Pro e contro: pannello aperto per questo articolo
   const [showProCon, setShowProCon] = useState(false);
-  useEffect(() => { setShowProCon(false); }, [item.id]);
+  // Tornando dal viewer aperto da un articolo del pannello: il pannello si riapre
+  useEffect(() => { setShowProCon(takeProConReturn(item.id)); }, [item.id]);
   // Lettura: avanzamento nello scroll e dimensione del testo (ricordata per questo browser)
   const [progress, setProgress] = useState(0);
   const [fontScale, setFontScale] = useState(1);
@@ -203,8 +204,10 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
     setSimilarError('');
     setSimilarLoading(false);
     setSimilarTitles(new Map());
-    setShowSimilar(!!initialSimilar);
-    if (initialSimilar) loadSimilar(item.id);
+    // Tornando dal viewer aperto da un risultato web: il pannello si riapre dov'era
+    const show = !!initialSimilar || takeWebSimilarReturn(item.id);
+    setShowSimilar(show);
+    if (show) loadSimilar(item.id);
   }, [item.id, initialSimilar, loadSimilar]);
 
   useEffect(() => {
@@ -544,7 +547,7 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
             {similar && !similarLoading && similar.length === 0 && (
               <p className="text-xs text-fg-muted mt-2">Nessun altro aggiornamento sullo stesso tema.</p>
             )}
-            <WebSimilar key={item.id} item={item} />
+            <WebSimilar key={item.id} item={item} viewerBack={viewerBack} />
             {similar && similar.length > 0 && (
               <ul className="item-similar-list">
                 {similar.map((s) => {
@@ -661,7 +664,8 @@ export default function ItemPreview({ item, viewerBack, onClose, onSave, onMarkU
         {showProCon && (
           <ProConPanel
             key={item.id}
-            itemId={item.id}
+            item={item}
+            viewerBack={viewerBack}
             html={paper ? `<p>${escapeHtml(paper.abstract)}</p>` : content?.html || undefined}
             onClose={() => setShowProCon(false)}
           />
